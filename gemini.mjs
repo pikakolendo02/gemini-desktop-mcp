@@ -1,0 +1,1612 @@
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import {listCdpTargets, withGeminiSession} from './cdp.mjs';
+
+const DEFAULT_TIMEOUT_MS = 180_000;
+const MAX_TIMEOUT_MS = 600_000;
+const PREFS_FILE = path.join(
+  process.env.XDG_CONFIG_HOME || path.join(os.homedir(), '.config'),
+  'gemini-desktop',
+  'mcp-prefs.json',
+);
+
+const IMAGE_VIDEO_EXT_RE = /\.(png|jpe?g|webp|gif|bmp|svg|avif|mp4|webm|mov|mkv)$/i;
+
+const THINKING_ALIASES = {
+  low: ['低', 'low', '快速'],
+  medium: ['中', 'medium', '适中'],
+  high: ['高', 'high', '详尽'],
+};
+
+let queueTail = Promise.resolve();
+let runSeq = 0;
+const runs = new Map(); // runId -> runRecord
+const MAX_STORED_RUNS = 30;
+
+function serialize(task) {
+  const next = queueTail.then(task, task);
+  queueTail = next.catch(() => {});
+  return next;
+}
+
+function sleep(ms) {
+  return new Promise(resolve => setTimeout(resolve, ms));
+}
+
+function loadPrefs() {
+  try {
+    const raw = fs.readFileSync(PREFS_FILE, 'utf8');
+    const parsed = JSON.parse(raw);
+    return {
+      default_model: typeof parsed?.default_model === 'string' ? parsed.default_model : '',
+      default_thinking_level:
+        typeof parsed?.default_thinking_level === 'string' ? parsed.default_thinking_level : '',
+    };
+  } catch {
+    return {default_model: '', default_thinking_level: ''};
+  }
+}
+
+function savePrefs(patch) {
+  const cur = loadPrefs();
+  const next = {
+    default_model: patch.default_model !== undefined ? String(patch.default_model || '').trim() : cur.default_model,
+    default_thinking_level:
+      patch.default_thinking_level !== undefined
+        ? String(patch.default_thinking_level || '').trim()
+        : cur.default_thinking_level,
+  };
+  fs.mkdirSync(path.dirname(PREFS_FILE), {recursive: true});
+  fs.writeFileSync(PREFS_FILE, JSON.stringify(next, null, 2) + '\n', {mode: 0o600});
+  return next;
+}
+
+function normalizeThinkingLevel(raw) {
+  const v = String(raw || '').trim().toLowerCase();
+  if (!v) return '';
+  for (const [canonical, aliases] of Object.entries(THINKING_ALIASES)) {
+    if (aliases.some(a => v === a || v.includes(a))) return canonical;
+  }
+  return v;
+}
+
+function pruneRuns() {
+  if (runs.size <= MAX_STORED_RUNS) return;
+  const keys = [...runs.keys()];
+  for (const k of keys.slice(0, keys.length - MAX_STORED_RUNS)) {
+    const r = runs.get(k);
+    if (r && r.status !== 'running' && r.status !== 'queued') {
+      runs.delete(k);
+    }
+  }
+}
+
+async function cdpClickPoint(session, x, y) {
+  await session.send('Input.dispatchMouseEvent', {type: 'mouseMoved', x: 1, y: 1});
+  await session.evaluate(`(() => {
+    for (const tip of document.querySelectorAll('.mat-mdc-tooltip-panel, mat-tooltip-component')) {
+      tip.style.pointerEvents = 'none';
+    }
+  })()`);
+  await session.send('Input.dispatchMouseEvent', {type: 'mouseMoved', x, y});
+  await session.send('Input.dispatchMouseEvent', {
+    type: 'mousePressed',
+    x,
+    y,
+    button: 'left',
+    clickCount: 1,
+  });
+  await session.send('Input.dispatchMouseEvent', {
+    type: 'mouseReleased',
+    x,
+    y,
+    button: 'left',
+    clickCount: 1,
+  });
+  await session.send('Input.dispatchMouseEvent', {type: 'mouseMoved', x: 1, y: 1});
+}
+
+async function cdpPressEscape(session) {
+  await session.send('Input.dispatchKeyEvent', {
+    type: 'rawKeyDown',
+    key: 'Escape',
+    code: 'Escape',
+    windowsVirtualKeyCode: 27,
+  });
+  await session.send('Input.dispatchKeyEvent', {
+    type: 'keyUp',
+    key: 'Escape',
+    code: 'Escape',
+    windowsVirtualKeyCode: 27,
+  });
+}
+
+// Reusable in-page DOM -> Markdown extractor (zero innerHTML, TrustedHTML safe)
+const IN_PAGE_EXTRACTORS = `
+function __gdmIsVisible(el) {
+  if (!(el instanceof Element)) return false;
+  const st = window.getComputedStyle(el);
+  if (st.display === 'none' || st.visibility === 'hidden' || st.opacity === '0') return false;
+  const r = el.getBoundingClientRect();
+  return r.width > 0 && r.height > 0;
+}
+
+function __gdmComputeFence(text) {
+  const matches = String(text || '').match(/\`{3,}/g) || [];
+  let maxLen = 2;
+  for (const m of matches) {
+    if (m.length > maxLen) maxLen = m.length;
+  }
+  return '\`'.repeat(maxLen + 1);
+}
+
+function __gdmExtractMath(el) {
+  const dm = el.getAttribute?.('data-math');
+  if (dm) return dm.trim();
+  const ann = el.querySelector?.('annotation[encoding="application/x-tex"]');
+  if (ann && ann.textContent) return ann.textContent.trim();
+  return '';
+}
+
+function __gdmExtractCodeBlock(el) {
+  const codeEl = el.matches?.('code') ? el : el.querySelector?.('code');
+  const code = (codeEl ? codeEl.textContent : el.textContent || '').replace(/\\r\\n/g, '\\n').replace(/\\n$/, '');
+  let lang = '';
+  const langHeader = el.closest?.('code-block')?.querySelector?.('.code-block-decoration span, .header span');
+  if (langHeader && langHeader.textContent) {
+    lang = langHeader.textContent.trim().toLowerCase();
+  }
+  if (!lang && codeEl) {
+    const m = (codeEl.className || '').match(/language-([a-z0-9_+-]+)/i);
+    if (m) lang = m[1].toLowerCase();
+  }
+  const fence = __gdmComputeFence(code);
+  return '\\n' + fence + lang + '\\n' + code + '\\n' + fence + '\\n\\n';
+}
+
+function __gdmTableToMd(table) {
+  const rows = [...table.querySelectorAll('tr')].map(tr =>
+    [...tr.querySelectorAll('th, td')].map(cell =>
+      __gdmNodeToMd(cell).replace(/\\s+/g, ' ').replace(/\\|/g, '\\\\|').trim(),
+    ),
+  ).filter(r => r.length > 0);
+  if (rows.length === 0) return '';
+  const cols = Math.max(...rows.map(r => r.length));
+  const norm = rows.map(r => {
+    while (r.length < cols) r.push('');
+    return r;
+  });
+  const lines = [
+    '| ' + norm[0].join(' | ') + ' |',
+    '| ' + norm[0].map(() => '---').join(' | ') + ' |',
+    ...norm.slice(1).map(r => '| ' + r.join(' | ') + ' |'),
+  ];
+  return '\\n' + lines.join('\\n') + '\\n\\n';
+}
+
+function __gdmChildrenToMd(node, depth = 0) {
+  let out = '';
+  for (const child of node.childNodes) {
+    out += __gdmNodeToMd(child, depth);
+  }
+  return out;
+}
+
+function __gdmNodeToMd(node, depth = 0) {
+  if (!node) return '';
+  if (node.nodeType === Node.TEXT_NODE) {
+    return node.nodeValue || '';
+  }
+  if (node.nodeType !== Node.ELEMENT_NODE) return '';
+
+  const tag = node.tagName.toLowerCase();
+  if (tag === 'style' || tag === 'script' || tag === 'noscript' || tag === 'button' || tag === 'mat-icon') {
+    return '';
+  }
+  if (node.matches?.('.code-block-decoration, copy-button, response-actions, .response-footer, model-thoughts, spark-thinking-steps')) {
+    return '';
+  }
+  if (node.matches?.('.math-block, [data-math].math-block')) {
+    const tex = __gdmExtractMath(node);
+    return tex ? '\\n$$\\n' + tex + '\\n$$\\n\\n' : '';
+  }
+  if (node.matches?.('.math-inline, [data-math], .katex')) {
+    const tex = __gdmExtractMath(node);
+    if (tex) return node.classList.contains('katex-display') ? '\\n$$\\n' + tex + '\\n$$\\n\\n' : '$' + tex + '$';
+  }
+  if (tag === 'code-block') {
+    const pre = node.querySelector('pre');
+    return pre ? __gdmExtractCodeBlock(pre) : __gdmExtractCodeBlock(node);
+  }
+  if (tag === 'pre') {
+    return __gdmExtractCodeBlock(node);
+  }
+  if (tag === 'code') {
+    const txt = (node.textContent || '').replace(/\\n/g, ' ');
+    return txt.includes('\`') ? '\`\` ' + txt + ' \`\`' : '\`' + txt + '\`';
+  }
+  if (tag === 'br') return '\\n';
+  if (tag === 'hr') return '\\n---\\n\\n';
+  if (tag === 'strong' || tag === 'b') {
+    const inner = __gdmChildrenToMd(node, depth).trim();
+    return inner ? '**' + inner + '**' : '';
+  }
+  if (tag === 'em' || tag === 'i') {
+    const inner = __gdmChildrenToMd(node, depth).trim();
+    return inner ? '*' + inner + '*' : '';
+  }
+  if (tag === 'del' || tag === 's') {
+    const inner = __gdmChildrenToMd(node, depth).trim();
+    return inner ? '~~' + inner + '~~' : '';
+  }
+  if (tag === 'a') {
+    const href = node.getAttribute('href') || '';
+    const inner = __gdmChildrenToMd(node, depth).trim();
+    if (!inner) return '';
+    return href && /^https?:\\/\\//i.test(href) ? '[' + inner + '](' + href + ')' : inner;
+  }
+  if (/^h[1-6]$/.test(tag)) {
+    const level = Number(tag[1]);
+    const inner = __gdmChildrenToMd(node, depth).trim();
+    return inner ? '\\n' + '#'.repeat(level) + ' ' + inner + '\\n\\n' : '';
+  }
+  if (tag === 'blockquote') {
+    const inner = __gdmChildrenToMd(node, depth).trim();
+    if (!inner) return '';
+    return '\\n' + inner.split('\\n').map(l => '> ' + l).join('\\n') + '\\n\\n';
+  }
+  if (tag === 'table') {
+    return __gdmTableToMd(node);
+  }
+  if (tag === 'ul' || tag === 'ol') {
+    const ordered = tag === 'ol';
+    const items = [...node.children].filter(c => c.tagName && c.tagName.toLowerCase() === 'li');
+    const indent = '  '.repeat(depth);
+    const lines = items.map((li, i) => {
+      const marker = ordered ? (i + 1) + '. ' : '- ';
+      const inner = __gdmChildrenToMd(li, depth + 1).trim().replace(/\\n{3,}/g, '\\n\\n');
+      return indent + marker + inner.replace(/\\n/g, '\\n' + indent + '  ');
+    });
+    return '\\n' + lines.join('\\n') + (depth === 0 ? '\\n\\n' : '');
+  }
+  if (tag === 'p') {
+    const inner = __gdmChildrenToMd(node, depth).trim();
+    return inner ? inner + '\\n\\n' : '';
+  }
+  return __gdmChildrenToMd(node, depth);
+}
+
+function __gdmNormalizeMd(raw) {
+  return String(raw || '')
+    .replace(/\\r\\n/g, '\\n')
+    .replace(/\\u200B/g, '')
+    .replace(/[ \\t]+\\n/g, '\\n')
+    .replace(/\\n{3,}/g, '\\n\\n')
+    .trim();
+}
+
+function __gdmExtractResponse(respEl, includeThoughts = false) {
+  if (!respEl) return {text: '', thoughts: '', hasCopyButton: false};
+  const mdRoot =
+    respEl.querySelector('message-content .markdown, message-content .markdown-main-panel, .markdown-main-panel') ||
+    respEl.querySelector('message-content');
+  let text = '';
+  if (mdRoot) {
+    text = __gdmNormalizeMd(__gdmNodeToMd(mdRoot));
+    if (!text) {
+      text = __gdmNormalizeMd(mdRoot.innerText || mdRoot.textContent || '');
+    }
+  }
+  let thoughts = '';
+  if (includeThoughts) {
+    const th = respEl.querySelector('model-thoughts, [data-test-id="model-thoughts"], spark-thinking-steps');
+    if (th) {
+      thoughts = __gdmNormalizeMd(th.innerText || th.textContent || '');
+    }
+  }
+  const copyBtn = respEl.querySelector('copy-button button, button[aria-label*="复制"], button[aria-label*="Copy"]');
+  return {
+    text,
+    thoughts,
+    hasCopyButton: Boolean(copyBtn),
+  };
+}
+
+function __gdmIsStopButton(btn) {
+  if (!btn) return false;
+  if (btn.classList.contains('stop')) return true;
+  const label = (btn.getAttribute('aria-label') || '') + ' ' + (btn.getAttribute('mattooltip') || '');
+  if (/stop|停止/i.test(label)) return true;
+  if (btn.querySelector('mat-icon[fonticon="stop"], [data-mat-icon-name="stop"], .stop-icon')) return true;
+  return false;
+}
+
+function __gdmFindStopButton() {
+  const candidates = document.querySelectorAll(
+    'button.send-button.stop, button.stop, button[aria-label*="停止"], button[aria-label*="Stop"], button[mattooltip*="停止"], button[mattooltip*="Stop"]',
+  );
+  for (const btn of candidates) {
+    if (btn.hasAttribute('disabled') || btn.getAttribute('aria-disabled') === 'true') continue;
+    if (__gdmIsVisible(btn) && __gdmIsStopButton(btn)) return btn;
+  }
+  return null;
+}
+
+function __gdmFindSendButton() {
+  const selectors = [
+    'button.send-button',
+    'button.submit',
+    'button[data-test-id="send-button"]',
+    'button[aria-label*="发送"]',
+    'button[aria-label*="傳送"]',
+    'button[aria-label*="Send"]',
+    'button[aria-label*="Submit"]',
+  ];
+  for (const sel of selectors) {
+    const btns = document.querySelectorAll(sel);
+    for (const btn of btns) {
+      if (btn.hasAttribute('disabled') || btn.getAttribute('aria-disabled') === 'true') continue;
+      if (!__gdmIsVisible(btn)) continue;
+      if (__gdmIsStopButton(btn)) continue;
+      return btn;
+    }
+  }
+  return null;
+}
+
+function __gdmFindEditor() {
+  const selectors = [
+    'rich-textarea .ql-editor[contenteditable="true"]',
+    'rich-textarea [role="textbox"][contenteditable="true"]',
+    '.ql-editor[contenteditable="true"]',
+  ];
+  for (const sel of selectors) {
+    const el = document.querySelector(sel);
+    if (el) return el;
+  }
+  return null;
+}
+
+function __gdmActiveModelName() {
+  const btn = document.querySelector(
+    'bard-mode-switcher button, [data-test-id="bard-mode-menu-button"], button.input-area-switch',
+  );
+  return (btn?.innerText || btn?.getAttribute('aria-label') || '').trim();
+}
+
+function __gdmIsTaskModeActive() {
+  // In Task mode, the folder picker button ("文件夹" / "Folder") is shown in the input bar
+  const btns = [...document.querySelectorAll('button')];
+  for (const b of btns) {
+    if (!__gdmIsVisible(b)) continue;
+    const txt = (b.innerText || '').replace(/\\s+/g, ' ').trim();
+    const aria = b.getAttribute('aria-label') || '';
+    if (/^(文件夹|資料夾|Folders?)$/i.test(txt) || /文件夹|資料夾|connected folder|attach folder/i.test(aria)) {
+      return true;
+    }
+  }
+  return false;
+}
+`;
+
+async function waitForEditorReady(session, timeoutMs = 15_000) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const ready = await session.evaluate(`(() => {
+      ${IN_PAGE_EXTRACTORS}
+      const ed = __gdmFindEditor();
+      return {
+        hasEditor: Boolean(ed),
+        hasModelBtn: Boolean(__gdmActiveModelName()),
+        url: location.href,
+        signedOut: location.hostname.includes('accounts.google.com'),
+      };
+    })()`);
+    if (ready?.signedOut) {
+      throw new Error('Gemini Desktop is on a sign-in page. Please sign in manually in Gemini Desktop.');
+    }
+    if (ready?.hasEditor) {
+      if (!ready.hasModelBtn) await sleep(400);
+      return ready;
+    }
+    await sleep(250);
+  }
+  throw new Error('Timed out waiting for Gemini prompt editor to become ready.');
+}
+
+async function navigateSurface(session, targetUrl) {
+  await session.send('Page.navigate', {url: targetUrl});
+  await sleep(700);
+  await waitForEditorReady(session, 20_000);
+}
+
+async function resetToNewChat(session, surface) {
+  const state = await session.evaluate(`(() => {
+    ${IN_PAGE_EXTRACTORS}
+    const prefix = (location.pathname.match(/^\\/u\\/\\d+(?=\\/|$)/) || [''])[0];
+    return {
+      url: location.href,
+      pathname: location.pathname,
+      prefix,
+      responseCount: document.querySelectorAll('model-response').length,
+      generating: Boolean(__gdmFindStopButton()),
+    };
+  })()`);
+
+  if (state.generating) {
+    const stopPoint = await session.evaluate(`(() => {
+      ${IN_PAGE_EXTRACTORS}
+      const btn = __gdmFindStopButton();
+      if (!btn) return null;
+      const r = btn.getBoundingClientRect();
+      return {x: r.left + r.width / 2, y: r.top + r.height / 2};
+    })()`);
+    if (stopPoint) {
+      await cdpClickPoint(session, stopPoint.x, stopPoint.y);
+      await sleep(500);
+    }
+  }
+
+  const desiredPath = surface === 'main' ? `${state.prefix}/app` : `${state.prefix}/mini`;
+  if (state.responseCount === 0 && state.pathname === desiredPath) {
+    return {url: state.url, reset: false};
+  }
+
+  const newChatPoint = await session.evaluate(`(() => {
+    ${IN_PAGE_EXTRACTORS}
+    const selectors = [
+      'button[aria-label*="发起新对话"]',
+      'button[aria-label*="新对话"]',
+      'a[aria-label*="发起新对话"]',
+      'a[aria-label*="新对话"]',
+      'button[aria-label*="New chat"]',
+      'a[aria-label*="New chat"]',
+      '[data-test-id="new-chat-button"]',
+    ];
+    for (const sel of selectors) {
+      const el = document.querySelector(sel);
+      if (el && __gdmIsVisible(el)) {
+        const r = el.getBoundingClientRect();
+        return {x: r.left + r.width / 2, y: r.top + r.height / 2};
+      }
+    }
+    return null;
+  })()`);
+  if (newChatPoint) {
+    await cdpClickPoint(session, newChatPoint.x, newChatPoint.y);
+    for (let i = 0; i < 16; i++) {
+      await sleep(250);
+      const afterCount = await session.evaluate(`document.querySelectorAll('model-response').length`);
+      if (afterCount === 0) {
+        const url = await session.evaluate('location.href');
+        return {url, reset: true};
+      }
+    }
+  }
+
+  // Never Page.navigate on /mini — full reload breaks MiniChat's hidden pill hydration
+  if (surface === 'mini') {
+    const url = await session.evaluate('location.href');
+    return {url, reset: false};
+  }
+
+  await navigateSurface(session, `https://gemini.google.com${desiredPath}`);
+  const url = await session.evaluate('location.href');
+  return {url, reset: true};
+}
+
+// --- Model & Thinking Level Inspection / Switching ---
+
+async function openModelMenuAndRead(session) {
+  const pre = await session.evaluate(`(() => {
+    ${IN_PAGE_EXTRACTORS}
+    const btn = document.querySelector(
+      'bard-mode-switcher button, [data-test-id="bard-mode-menu-button"], button.input-area-switch',
+    );
+    if (!btn || !__gdmIsVisible(btn)) return null;
+    const r = btn.getBoundingClientRect();
+    return {
+      activeModel: __gdmActiveModelName(),
+      btnPoint: {x: r.left + r.width / 2, y: r.top + r.height / 2},
+    };
+  })()`);
+  if (!pre) {
+    throw new Error('Model switcher button not found on the current Gemini surface.');
+  }
+
+  await cdpClickPoint(session, pre.btnPoint.x, pre.btnPoint.y);
+  await sleep(350);
+
+  const rawItems = await session.evaluate(`(() => {
+    const items = [...document.querySelectorAll('.cdk-overlay-pane [role="menuitem"], .cdk-overlay-pane [role="menuitemradio"], .cdk-overlay-pane button.mat-mdc-menu-item')];
+    return items.map(el => {
+      const r = el.getBoundingClientRect();
+      const text = (el.innerText || el.textContent || '').replace(/\\s+/g, ' ').trim();
+      const selected =
+        el.getAttribute('aria-checked') === 'true' ||
+        el.classList.contains('is-selected') ||
+        Boolean(el.querySelector('[fonticon="check"], [data-mat-icon-name="check"]'));
+      return {
+        text,
+        selected,
+        point: {x: r.left + r.width / 2, y: r.top + r.height / 2},
+      };
+    }).filter(x => x.text);
+  })()`);
+
+  const models = [];
+  const thinkingLevels = [];
+  let inThinkingSection = false;
+
+  for (const item of rawItems) {
+    if (/^(思考等级|思考等級|Thinking level)$/i.test(item.text)) {
+      inThinkingSection = true;
+      continue;
+    }
+    if (inThinkingSection || /^(低|中|高|Low|Medium|High)\b/i.test(item.text)) {
+      thinkingLevels.push(item);
+    } else {
+      models.push(item);
+    }
+  }
+
+  return {
+    activeModel: pre.activeModel,
+    models,
+    thinkingLevels,
+  };
+}
+
+async function applyModelAndThinking(session, requestedModel, requestedThinking) {
+  const wantModel = String(requestedModel || '').trim();
+  const wantThinking = normalizeThinkingLevel(requestedThinking);
+  if (!wantModel && !wantThinking) {
+    return {
+      active_model: await session.evaluate(`(() => { ${IN_PAGE_EXTRACTORS} return __gdmActiveModelName(); })()`),
+    };
+  }
+
+  let selectedModelText = '';
+  let selectedThinkingText = '';
+
+  if (wantModel) {
+    const menu = await openModelMenuAndRead(session);
+    const wantedLower = wantModel.toLowerCase();
+    const match = menu.models.find(m => m.text.toLowerCase().includes(wantedLower));
+    if (!match) {
+      await cdpPressEscape(session);
+      throw new Error(
+        `Model "${wantModel}" not found. Available models: ${menu.models.map(m => m.text).join(' | ') || 'none'}`,
+      );
+    }
+    selectedModelText = match.text;
+    if (match.selected) {
+      await cdpPressEscape(session);
+    } else {
+      await cdpClickPoint(session, match.point.x, match.point.y);
+      await sleep(300);
+    }
+  }
+
+  if (wantThinking) {
+    const menu = await openModelMenuAndRead(session);
+    if (menu.thinkingLevels.length === 0) {
+      await cdpPressEscape(session);
+    } else {
+      const aliases = THINKING_ALIASES[wantThinking] || [wantThinking];
+      const match = menu.thinkingLevels.find(lvl => {
+        const low = lvl.text.toLowerCase();
+        return aliases.some(a => low.startsWith(a) || low.includes(a));
+      });
+      if (!match) {
+        await cdpPressEscape(session);
+        throw new Error(
+          `Thinking level "${requestedThinking}" not found. Available levels: ${menu.thinkingLevels.map(l => l.text).join(' | ')}`,
+        );
+      }
+      selectedThinkingText = match.text;
+      if (match.selected) {
+        await cdpPressEscape(session);
+      } else {
+        await cdpClickPoint(session, match.point.x, match.point.y);
+        await sleep(300);
+      }
+    }
+  }
+
+  const activeModel = await session.evaluate(`(() => { ${IN_PAGE_EXTRACTORS} return __gdmActiveModelName(); })()`);
+  return {
+    active_model: activeModel,
+    ...(selectedModelText ? {matched_model: selectedModelText} : {}),
+    ...(selectedThinkingText ? {matched_thinking_level: selectedThinkingText} : {}),
+  };
+}
+
+// --- Chat / Task Mode & Connected Folder Selection ---
+
+async function setChatOrTaskMode(session, desiredMode, folderName) {
+  const targetMode = folderName ? 'task' : desiredMode;
+  if (!targetMode) return {mode: 'unchanged'};
+
+  const cur = await session.evaluate(`(() => {
+    ${IN_PAGE_EXTRACTORS}
+    return {
+      isTask: __gdmIsTaskModeActive(),
+      responseCount: document.querySelectorAll('model-response').length,
+    };
+  })()`);
+
+  const wantTask = targetMode === 'task';
+  if (cur.isTask !== wantTask) {
+    if (cur.responseCount > 0) {
+      throw new Error(
+        `Cannot switch between Chat and Task mode mid-conversation. Pass new_chat: true to start a fresh ${targetMode} session.`,
+      );
+    }
+
+    // Try clicking the visible "任务" / "Task" pill button first, else use native shortcut Ctrl+.
+    const togglePt = await session.evaluate(`(() => {
+      ${IN_PAGE_EXTRACTORS}
+      const btns = [...document.querySelectorAll('button')];
+      for (const b of btns) {
+        if (!__gdmIsVisible(b)) continue;
+        const txt = (b.innerText || '').replace(/\\s+/g, ' ').trim();
+        if (/^(任务|任務|Task|Tasks)$/i.test(txt)) {
+          const r = b.getBoundingClientRect();
+          return {x: r.left + r.width / 2, y: r.top + r.height / 2};
+        }
+      }
+      return null;
+    })()`);
+
+    if (togglePt) {
+      await cdpClickPoint(session, togglePt.x, togglePt.y);
+    } else {
+      await session.send('Input.dispatchKeyEvent', {
+        type: 'rawKeyDown',
+        key: '.',
+        code: 'Period',
+        windowsVirtualKeyCode: 190,
+        modifiers: 2, // Ctrl+.
+      });
+      await session.send('Input.dispatchKeyEvent', {
+        type: 'keyUp',
+        key: '.',
+        code: 'Period',
+        windowsVirtualKeyCode: 190,
+        modifiers: 2,
+      });
+    }
+    await sleep(450);
+
+    const afterToggle = await session.evaluate(`(() => { ${IN_PAGE_EXTRACTORS} return __gdmIsTaskModeActive(); })()`);
+    if (wantTask && !afterToggle) {
+      throw new Error(
+        'Could not activate Task mode. Make sure the Gemini Desktop main window is open on a new chat and Task mode is enabled.',
+      );
+    }
+  }
+
+  let selectedFolder = '';
+  if (wantTask && folderName) {
+    const folderBtnPt = await session.evaluate(`(() => {
+      ${IN_PAGE_EXTRACTORS}
+      const btns = [...document.querySelectorAll('button')];
+      for (const b of btns) {
+        if (!__gdmIsVisible(b)) continue;
+        const txt = (b.innerText || '').replace(/\\s+/g, ' ').trim();
+        const aria = b.getAttribute('aria-label') || '';
+        if (/^(文件夹|資料夾|Folders?)$/i.test(txt) || /文件夹|資料夾|connected folder|attach folder/i.test(aria)) {
+          const r = b.getBoundingClientRect();
+          return {x: r.left + r.width / 2, y: r.top + r.height / 2};
+        }
+      }
+      return null;
+    })()`);
+
+    if (!folderBtnPt) {
+      throw new Error('Folder dropdown button not found in Task mode.');
+    }
+
+    await cdpClickPoint(session, folderBtnPt.x, folderBtnPt.y);
+    await sleep(350);
+
+    const wantedLower = String(folderName).trim().toLowerCase();
+    const scan = await session.evaluate(`(() => {
+      ${IN_PAGE_EXTRACTORS}
+      const wanted = ${JSON.stringify(wantedLower)};
+      const candidates = [...document.querySelectorAll('.cdk-overlay-pane button, .cdk-overlay-pane [role="menuitem"], .cdk-overlay-pane [role="option"], .cdk-overlay-pane mat-list-item, .cdk-overlay-pane li')];
+      const available = [];
+      let match = null;
+      for (const el of candidates) {
+        if (!__gdmIsVisible(el)) continue;
+        const txt = (el.innerText || '').replace(/\\s+/g, ' ').trim();
+        if (!txt || /搜索文件夹|添加新文件夹|Search folders|Add new folder/i.test(txt)) continue;
+        available.push(txt);
+        if (!match && txt.toLowerCase().includes(wanted)) {
+          const r = el.getBoundingClientRect();
+          match = {text: txt, point: {x: r.left + r.width / 2, y: r.top + r.height / 2}};
+        }
+      }
+      return {available, match};
+    })()`);
+
+    if (!scan?.match) {
+      await cdpPressEscape(session);
+      throw new Error(
+        `Folder "${folderName}" not found in Task folder list. Available connected folders: ${(scan?.available || []).join(' | ') || 'none'}`,
+      );
+    }
+
+    await cdpClickPoint(session, scan.match.point.x, scan.match.point.y);
+    await sleep(350);
+    selectedFolder = scan.match.text;
+  }
+
+  return {mode: targetMode, ...(selectedFolder ? {folder: selectedFolder} : {})};
+}
+
+// --- Local File & Image Upload via CDP DOM.setFileInputFiles ---
+
+async function attachLocalFiles(session, filePaths) {
+  if (!Array.isArray(filePaths) || filePaths.length === 0) return [];
+
+  const resolved = [];
+  for (const fp of filePaths) {
+    const abs = path.resolve(String(fp || '').trim());
+    if (!fs.existsSync(abs) || !fs.statSync(abs).isFile()) {
+      throw new Error(`Attachment file not found or not a regular file: ${abs}`);
+    }
+    resolved.push(abs);
+  }
+
+  await session.send('DOM.enable');
+  const doc = await session.send('DOM.getDocument', {depth: -1, pierce: true});
+  const rootId = doc?.root?.nodeId;
+  if (!rootId) throw new Error('Failed to get DOM root for file upload');
+
+  const query = await session.send('DOM.querySelectorAll', {
+    nodeId: rootId,
+    selector: 'input[type="file"]',
+  });
+  const nodeIds = query?.nodeIds || [];
+  if (nodeIds.length === 0) {
+    throw new Error('No <input type="file"> element found on the Gemini page.');
+  }
+
+  // Classify inputs by accept attribute
+  let mediaInputId = null;
+  let docInputId = null;
+  for (const nid of nodeIds) {
+    const attrsRes = await session.send('DOM.getAttributes', {nodeId: nid}).catch(() => ({attributes: []}));
+    const attrs = attrsRes?.attributes || [];
+    let accept = '';
+    for (let i = 0; i < attrs.length; i += 2) {
+      if (attrs[i] === 'accept') accept = attrs[i + 1] || '';
+    }
+    if (!mediaInputId && accept.includes('image/')) {
+      mediaInputId = nid;
+    } else if (!docInputId && accept) {
+      docInputId = nid;
+    }
+  }
+  const fallbackId = docInputId || mediaInputId || nodeIds[0];
+
+  const mediaFiles = resolved.filter(f => IMAGE_VIDEO_EXT_RE.test(f));
+  const otherFiles = resolved.filter(f => !IMAGE_VIDEO_EXT_RE.test(f));
+
+  if (mediaFiles.length > 0) {
+    await session.send('DOM.setFileInputFiles', {
+      nodeId: mediaInputId || fallbackId,
+      files: mediaFiles,
+    });
+    await sleep(300);
+  }
+  if (otherFiles.length > 0) {
+    await session.send('DOM.setFileInputFiles', {
+      nodeId: docInputId || fallbackId,
+      files: otherFiles,
+    });
+    await sleep(300);
+  }
+
+  // Wait for upload spinners to settle (up to 15s)
+  const uploadDeadline = Date.now() + 15_000;
+  await sleep(600);
+  while (Date.now() < uploadDeadline) {
+    const uploading = await session.evaluate(`(() => {
+      const spinners = document.querySelectorAll(
+        'uploader-file-preview mat-progress-spinner, uploader-file-preview .loading, [class*="upload"] mat-progress-spinner, [aria-label*="上传中"], [aria-label*="Uploading"]',
+      );
+      for (const s of spinners) {
+        const r = s.getBoundingClientRect();
+        if (r.width > 0 && r.height > 0) return true;
+      }
+      return false;
+    })()`);
+    if (!uploading) break;
+    await sleep(300);
+  }
+
+  return resolved;
+}
+
+// --- Delete Conversation (Same-origin RPC GzXR5e with native fallback) ---
+
+function extractConversationId(urlOrId) {
+  const s = String(urlOrId || '').trim();
+  if (!s) return '';
+  if (/^c_[a-f0-9]+$/i.test(s)) return s;
+  if (/^[a-f0-9]{10,}$/i.test(s)) return `c_${s}`;
+  const m = s.match(/\/(?:app|mini)\/([a-f0-9]{8,})/i);
+  return m ? `c_${m[1]}` : '';
+}
+
+async function deleteConversationOnPage(session, convId) {
+  return session.evaluate(`(async () => {
+    try {
+      const wiz = window.WIZ_global_data || {};
+      const at = wiz.SNlM0e;
+      if (!at) return {ok: false, error: 'missing_wiz_token'};
+      const prefix = (location.pathname.match(/^\\/u\\/\\d+(?=\\/|$)/) || [''])[0];
+      const args = JSON.stringify([${JSON.stringify(convId)}]);
+      const freq = JSON.stringify([[['GzXR5e', args, null, 'generic']]]);
+      const body = 'f.req=' + encodeURIComponent(freq) + '&at=' + encodeURIComponent(at) + '&';
+      const reqid = 100000 + (Math.floor(performance.now()) % 800000);
+      const url = location.origin + prefix + '/_/BardChatUi/data/batchexecute?rpcids=GzXR5e'
+        + '&source-path=' + encodeURIComponent(prefix + '/app')
+        + '&bl=' + encodeURIComponent(wiz.cfb2h || '')
+        + '&f.sid=' + encodeURIComponent(wiz.FdrFJe || '')
+        + '&hl=en&_reqid=' + reqid + '&rt=c';
+      const resp = await fetch(url, {
+        method: 'POST',
+        headers: {'Content-Type': 'application/x-www-form-urlencoded;charset=UTF-8'},
+        body,
+        credentials: 'include',
+      });
+      const text = await resp.text();
+      const ok = resp.ok && text.includes('wrb.fr') && !text.includes('null,null,null,null,null,null,null');
+      return {ok: resp.ok && text.includes('wrb.fr'), status: resp.status, rpc: 'GzXR5e', deleted_id: ${JSON.stringify(convId)}};
+    } catch (e) {
+      return {ok: false, error: String(e)};
+    }
+  })()`);
+}
+
+// --- Quota RPC ---
+
+async function fetchQuotaOnPage(session) {
+  return session.evaluate(`(async () => {
+    try {
+      const wiz = window.WIZ_global_data || {};
+      const at = wiz.SNlM0e;
+      if (!at) return null;
+      const prefix = (location.pathname.match(/^\\/u\\/\\d+(?=\\/|$)/) || [''])[0];
+      const freq = JSON.stringify([[['jSf9Qc', '[]', null, 'generic']]]);
+      const body = 'f.req=' + encodeURIComponent(freq) + '&at=' + encodeURIComponent(at) + '&';
+      const reqid = 100000 + (Math.floor(performance.now()) % 800000);
+      const url = location.origin + prefix + '/_/BardChatUi/data/batchexecute?rpcids=jSf9Qc'
+        + '&source-path=' + encodeURIComponent(prefix + '/usage')
+        + '&bl=' + encodeURIComponent(wiz.cfb2h || '')
+        + '&f.sid=' + encodeURIComponent(wiz.FdrFJe || '')
+        + '&hl=en&_reqid=' + reqid + '&rt=c';
+      const resp = await fetch(url, {
+        method: 'POST',
+        headers: {'Content-Type': 'application/x-www-form-urlencoded;charset=UTF-8'},
+        body,
+        credentials: 'include',
+      });
+      if (!resp.ok) return null;
+      const text = await resp.text();
+      const idx = text.indexOf('[["wrb.fr"');
+      if (idx < 0) return null;
+      let depth = 0, inStr = false, esc = false, end = -1;
+      for (let i = idx; i < text.length; i++) {
+        const c = text[i];
+        if (inStr) { if (esc) esc = false; else if (c === '\\\\') esc = true; else if (c === '"') inStr = false; }
+        else if (c === '"') inStr = true;
+        else if (c === '[') depth++;
+        else if (c === ']') { depth--; if (depth === 0) { end = i; break; } }
+      }
+      if (end < 0) return null;
+      const outer = JSON.parse(text.slice(idx, end + 1));
+      for (const item of outer) {
+        if (Array.isArray(item) && item[0] === 'wrb.fr' && typeof item[2] === 'string') {
+          const payload = JSON.parse(item[2]);
+          if (!Array.isArray(payload)) continue;
+          const list = payload.find(a => Array.isArray(a) && a.some(x => Array.isArray(x) && x.length >= 4 && typeof x[1] === 'number' && typeof x[2] === 'number'));
+          if (!list) continue;
+          const out = {};
+          for (const entry of list) {
+            if (!Array.isArray(entry) || entry.length < 4) continue;
+            const pct = Math.min(100, Math.max(0, Math.round(entry[1] * 100)));
+            const resetEpoch = Array.isArray(entry[3]?.[0]) ? entry[3][0][0] : null;
+            const resetAt = typeof resetEpoch === 'number' ? new Date(resetEpoch * 1000).toISOString() : null;
+            if (entry[2] === 1) out.five_hour = {used_percent: pct, reset_at: resetAt};
+            if (entry[2] === 2) out.weekly = {used_percent: pct, reset_at: resetAt};
+          }
+          return out;
+        }
+      }
+      return null;
+    } catch {
+      return null;
+    }
+  })()`);
+}
+
+// --- Surface Resolution ---
+
+async function resolveSurface(requestedSurface, {requireMain = false} = {}) {
+  const {targets} = await listCdpTargets();
+  const pages = targets.filter(
+    t => t && t.type === 'page' && typeof t.url === 'string' && t.url.includes('gemini.google.com'),
+  );
+  const isMini = t => /^https:\/\/gemini\.google\.com(?:\/u\/\d+)?\/mini(?:\/|\?|$)/.test(t.url);
+  const hasMini = pages.some(isMini);
+  const hasMain = pages.some(t => !isMini(t));
+
+  if (requireMain) {
+    if (!hasMain) {
+      throw new Error(
+        'Task mode / folder selection requires the Gemini Desktop main window, which is currently closed. ' +
+          'Click the Gemini tray icon to show the main window (minimizing it afterwards is fine), or use mode: "chat".',
+      );
+    }
+    return 'main';
+  }
+
+  if (requestedSurface === 'main') {
+    if (hasMain) return 'main';
+    if (hasMini) return 'mini';
+  }
+  if (requestedSurface === 'mini') {
+    if (hasMini) return 'mini';
+    if (hasMain) return 'main';
+  }
+
+  // 'auto': prefer hydrated mini so we don't disturb main window; fall back to main
+  if (hasMini) {
+    try {
+      const miniHealthy = await withGeminiSession('mini', async session => {
+        return session.evaluate(`(() => {
+          ${IN_PAGE_EXTRACTORS}
+          return Boolean(__gdmFindEditor() && __gdmActiveModelName());
+        })()`);
+      });
+      if (miniHealthy) return 'mini';
+    } catch {}
+  }
+  if (hasMain) return 'main';
+  if (hasMini) return 'mini';
+  throw new Error('No Gemini Desktop page target found via CDP.');
+}
+
+// --- Exported MCP Operations ---
+
+export async function getGeminiStatus() {
+  const {endpoint, targets} = await listCdpTargets();
+  const geminiPages = targets.filter(
+    t => t && t.type === 'page' && typeof t.url === 'string' && t.url.includes('gemini.google.com'),
+  );
+
+  const surfaces = [];
+  let quota = null;
+
+  for (const target of geminiPages) {
+    const isMini = /^https:\/\/gemini\.google\.com(?:\/u\/\d+)?\/mini(?:\/|\?|$)/.test(target.url);
+    const kind = isMini ? 'mini' : 'main';
+    try {
+      const details = await withGeminiSession(kind, async session => {
+        const info = await session.evaluate(`(() => {
+          ${IN_PAGE_EXTRACTORS}
+          return {
+            url: location.href,
+            title: document.title,
+            visibility: document.visibilityState,
+            model: __gdmActiveModelName(),
+            task_mode: __gdmIsTaskModeActive(),
+            generating: Boolean(__gdmFindStopButton()),
+            response_count: document.querySelectorAll('model-response').length,
+            editor_ready: Boolean(__gdmFindEditor()),
+          };
+        })()`);
+        if (!quota) {
+          quota = await fetchQuotaOnPage(session);
+        }
+        return info;
+      });
+      surfaces.push({surface: kind, ...details});
+    } catch (err) {
+      surfaces.push({surface: kind, url: target.url, error: err?.message || String(err)});
+    }
+  }
+
+  const recentRuns = [...runs.values()].slice(-5).map(r => ({
+    run_id: r.id,
+    status: r.status,
+    surface: r.surface,
+    started_at: r.startedAt,
+    elapsed_ms: (r.finishedAt || Date.now()) - r.startedAt,
+  }));
+
+  return {
+    connected: true,
+    cdp_endpoint: endpoint.httpBase,
+    cdp_source: endpoint.source,
+    saved_defaults: loadPrefs(),
+    surfaces,
+    quota,
+    recent_runs: recentRuns,
+  };
+}
+
+export async function listGeminiModels({surface = 'auto'} = {}) {
+  return serialize(async () => {
+    const resolved = await resolveSurface(surface);
+    return withGeminiSession(
+      resolved,
+      async session => {
+        const menu = await openModelMenuAndRead(session);
+        await cdpPressEscape(session);
+        return {
+          surface: resolved,
+          active_model: menu.activeModel,
+          models: menu.models.map(({text, selected}) => ({name: text, selected})),
+          thinking_levels: menu.thinkingLevels.map(({text, selected}) => ({name: text, selected})),
+          saved_defaults: loadPrefs(),
+        };
+      },
+      {emulateFocus: true},
+    );
+  });
+}
+
+export async function setGeminiModel({model = '', thinking_level = '', surface = 'auto'} = {}) {
+  const cleanModel = String(model || '').trim();
+  const cleanThinking = normalizeThinkingLevel(thinking_level);
+  if (!cleanModel && !cleanThinking) {
+    throw new Error('Provide at least one of `model` or `thinking_level`.');
+  }
+
+  return serialize(async () => {
+    const resolved = await resolveSurface(surface);
+    const applied = await withGeminiSession(
+      resolved,
+      async session => applyModelAndThinking(session, cleanModel, cleanThinking),
+      {emulateFocus: true},
+    );
+    const saved = savePrefs({
+      ...(cleanModel ? {default_model: cleanModel} : {}),
+      ...(cleanThinking ? {default_thinking_level: cleanThinking} : {}),
+    });
+    return {
+      surface: resolved,
+      ...applied,
+      saved_defaults: saved,
+    };
+  });
+}
+
+export async function deleteGeminiChat({conversation_url = '', surface = 'auto'} = {}) {
+  return serialize(async () => {
+    const resolved = await resolveSurface(surface);
+    return withGeminiSession(
+      resolved,
+      async session => {
+        let convId = extractConversationId(conversation_url);
+        let curUrl = await session.evaluate('location.href');
+        if (!convId) {
+          convId = extractConversationId(curUrl);
+        }
+        if (!convId) {
+          throw new Error(
+            `No conversation ID found in "${conversation_url || curUrl}". Pass a full Gemini conversation URL (https://gemini.google.com/app/<id>) or hex ID.`,
+          );
+        }
+
+        const res = await deleteConversationOnPage(session, convId);
+        // If we just deleted the currently open conversation, reset surface to a fresh chat
+        if (res.ok && extractConversationId(curUrl) === convId) {
+          await resetToNewChat(session, resolved).catch(() => {});
+        }
+        return {surface: resolved, ...res};
+      },
+      {emulateFocus: true},
+    );
+  });
+}
+
+export async function newGeminiChat({surface = 'auto'} = {}) {
+  return serialize(async () => {
+    const resolved = await resolveSurface(surface);
+    return withGeminiSession(
+      resolved,
+      async session => {
+        const res = await resetToNewChat(session, resolved);
+        const model = await session.evaluate(`(() => { ${IN_PAGE_EXTRACTORS} return __gdmActiveModelName(); })()`);
+        return {surface: resolved, ...res, model};
+      },
+      {emulateFocus: true},
+    );
+  });
+}
+
+export async function readLastResponses({surface = 'main', turns = 1, include_thoughts = false} = {}) {
+  const limit = Math.min(20, Math.max(1, Number(turns) || 1));
+  const resolved = await resolveSurface(surface);
+  return withGeminiSession(resolved, async session => {
+    return session.evaluate(`(() => {
+      ${IN_PAGE_EXTRACTORS}
+      const resps = [...document.querySelectorAll('model-response')];
+      const queries = [...document.querySelectorAll('user-query')];
+      const count = ${limit};
+      const start = Math.max(0, resps.length - count);
+      const items = [];
+      for (let i = start; i < resps.length; i++) {
+        const extracted = __gdmExtractResponse(resps[i], ${Boolean(include_thoughts)});
+        const q = queries[i];
+        items.push({
+          turn: i + 1,
+          user: q ? __gdmNormalizeMd(q.innerText || '') : '',
+          assistant: extracted.text,
+          ...(extracted.thoughts ? {thoughts: extracted.thoughts} : {}),
+        });
+      }
+      return {
+        surface: ${JSON.stringify(resolved)},
+        url: location.href,
+        title: document.title,
+        model: __gdmActiveModelName(),
+        task_mode: __gdmIsTaskModeActive(),
+        generating: Boolean(__gdmFindStopButton()),
+        total_responses: resps.length,
+        turns: items,
+      };
+    })()`);
+  });
+}
+
+async function executeAsk(opts, runRecord = null) {
+  const {
+    prompt,
+    new_chat = false,
+    conversation_url = '',
+    model = '',
+    thinking_level = '',
+    mode = '',
+    folder = '',
+    files = [],
+    ephemeral = false,
+    include_thoughts = false,
+    surface = 'auto',
+    timeout_ms = DEFAULT_TIMEOUT_MS,
+  } = opts;
+
+  const cleanPrompt = String(prompt ?? '').trim();
+  if (!cleanPrompt) {
+    throw new Error('`prompt` must be a non-empty string.');
+  }
+
+  const prefs = loadPrefs();
+  const effectiveModel = String(model || prefs.default_model || '').trim();
+  const effectiveThinking = normalizeThinkingLevel(thinking_level || prefs.default_thinking_level || '');
+  const wantMode = folder ? 'task' : String(mode || '').trim().toLowerCase();
+  const requireMain = wantMode === 'task' || Boolean(folder) || Boolean(conversation_url);
+  const needNewChat = Boolean(new_chat || wantMode === 'task' || folder || ephemeral);
+  const maxWaitMs = Math.min(MAX_TIMEOUT_MS, Math.max(15_000, Number(timeout_ms) || DEFAULT_TIMEOUT_MS));
+
+  const resolved = await resolveSurface(surface, {requireMain});
+  if (runRecord) {
+    runRecord.surface = resolved;
+    runRecord.status = 'running';
+  }
+
+  return withGeminiSession(
+    resolved,
+    async session => {
+      if (runRecord?.cancelled) throw new Error('Run cancelled before starting.');
+
+      // 1. Navigate to target URL or start a fresh chat
+      if (conversation_url) {
+        let parsed;
+        try {
+          parsed = new URL(conversation_url);
+        } catch {
+          throw new Error(`Invalid conversation_url: ${conversation_url}`);
+        }
+        if (parsed.hostname !== 'gemini.google.com') {
+          throw new Error('conversation_url must be on https://gemini.google.com');
+        }
+        const curUrl = await session.evaluate('location.href');
+        if (curUrl !== parsed.href) {
+          await navigateSurface(session, parsed.href);
+        }
+      } else if (needNewChat) {
+        await resetToNewChat(session, resolved);
+      } else {
+        await waitForEditorReady(session, 15_000);
+      }
+
+      if (resolved === 'mini') {
+        const hasModel = await session.evaluate(`(() => { ${IN_PAGE_EXTRACTORS} return Boolean(__gdmActiveModelName()); })()`);
+        if (!hasModel) {
+          throw new Error(
+            'Gemini MiniChat surface is not hydrated (model selector missing). ' +
+              'Open the Gemini main window or toggle MiniChat once, or pass surface: "main".',
+          );
+        }
+      }
+
+      // 2. Ensure not busy
+      const busy = await session.evaluate(`(() => { ${IN_PAGE_EXTRACTORS} return Boolean(__gdmFindStopButton()); })()`);
+      if (busy) {
+        throw new Error(
+          `Gemini Desktop (${resolved}) is currently generating a response. Wait for it to finish, call gemini_cancel_run, or pass new_chat: true.`,
+        );
+      }
+
+      // 3. Optional Chat/Task mode + connected folder
+      let modeInfo = {};
+      if (wantMode || folder) {
+        modeInfo = await setChatOrTaskMode(session, wantMode || 'chat', folder);
+      }
+
+      // 4. Optional model & thinking level switch (Task mode manages thinking automatically)
+      const appliedThinking = wantMode === 'task' ? '' : effectiveThinking;
+      if (effectiveModel || appliedThinking) {
+        await applyModelAndThinking(session, effectiveModel, appliedThinking);
+      }
+
+      // 5. Optional local file/image attachments via CDP DOM.setFileInputFiles
+      let attachedFiles = [];
+      if (Array.isArray(files) && files.length > 0) {
+        attachedFiles = await attachLocalFiles(session, files);
+      }
+
+      // 6. Focus editor, clear draft, insert prompt via genuine CDP Input.insertText, click Send
+      const pre = await session.evaluate(`(() => {
+        ${IN_PAGE_EXTRACTORS}
+        const editor = __gdmFindEditor();
+        if (!editor) return {ok: false, error: 'Prompt editor not found'};
+        editor.scrollIntoView?.({block: 'nearest'});
+        const r = editor.getBoundingClientRect();
+        return {
+          ok: true,
+          prevCount: document.querySelectorAll('model-response').length,
+          prevQueryCount: document.querySelectorAll('user-query').length,
+          edPoint: {x: r.left + Math.min(24, r.width / 2), y: r.top + Math.min(14, r.height / 2)},
+        };
+      })()`);
+      if (!pre?.ok) {
+        throw new Error(`Failed to locate prompt editor: ${pre?.error || 'unknown error'}`);
+      }
+
+      await cdpClickPoint(session, pre.edPoint.x, pre.edPoint.y);
+      await session.send('Input.dispatchKeyEvent', {
+        type: 'rawKeyDown',
+        key: 'a',
+        code: 'KeyA',
+        windowsVirtualKeyCode: 65,
+        modifiers: 2,
+      });
+      await session.send('Input.dispatchKeyEvent', {
+        type: 'keyUp',
+        key: 'a',
+        code: 'KeyA',
+        windowsVirtualKeyCode: 65,
+        modifiers: 2,
+      });
+      await session.send('Input.dispatchKeyEvent', {
+        type: 'rawKeyDown',
+        key: 'Backspace',
+        code: 'Backspace',
+        windowsVirtualKeyCode: 8,
+      });
+      await session.send('Input.dispatchKeyEvent', {
+        type: 'keyUp',
+        key: 'Backspace',
+        code: 'Backspace',
+        windowsVirtualKeyCode: 8,
+      });
+      await sleep(80);
+      await session.send('Input.insertText', {text: cleanPrompt});
+
+      const sendResult = await session.evaluate(`(async () => {
+        ${IN_PAGE_EXTRACTORS}
+        let sendBtn = null;
+        let lastRect = null;
+        let stableCount = 0;
+        for (let i = 0; i < 30; i++) {
+          await new Promise(r => setTimeout(r, 100));
+          sendBtn = __gdmFindSendButton();
+          if (!sendBtn) {
+            lastRect = null;
+            stableCount = 0;
+            continue;
+          }
+          sendBtn.scrollIntoView?.({block: 'nearest', inline: 'nearest'});
+          const r = sendBtn.getBoundingClientRect();
+          if (lastRect && Math.abs(r.left - lastRect.left) < 1 && Math.abs(r.top - lastRect.top) < 1) {
+            stableCount++;
+            if (stableCount >= 2) break;
+          } else {
+            stableCount = 0;
+          }
+          lastRect = {left: r.left, top: r.top, width: r.width, height: r.height};
+        }
+        if (!sendBtn) return {ok: false, error: 'Send button did not become available'};
+        const r = sendBtn.getBoundingClientRect();
+        return {
+          ok: true,
+          sendPoint: {x: r.left + r.width / 2, y: r.top + r.height / 2},
+        };
+      })()`);
+
+      if (!sendResult?.ok || !sendResult.sendPoint) {
+        throw new Error(`Failed to send prompt: ${sendResult?.error || 'send button unavailable'}`);
+      }
+
+      await cdpClickPoint(session, sendResult.sendPoint.x, sendResult.sendPoint.y);
+
+      const prevCount = pre.prevCount;
+      const prevQueryCount = pre.prevQueryCount;
+      const startedAt = Date.now();
+      const deadline = startedAt + maxWaitMs;
+
+      let seenActivity = false;
+      let retriedSend = false;
+      let lastText = '';
+      let stableSince = 0;
+
+      // 7. Poll until generation finishes (or cancelled)
+      while (Date.now() < deadline) {
+        if (runRecord?.cancelled) {
+          const stopPt = await session.evaluate(`(() => {
+            ${IN_PAGE_EXTRACTORS}
+            const b = __gdmFindStopButton();
+            if (!b) return null;
+            const r = b.getBoundingClientRect();
+            return {x: r.left + r.width / 2, y: r.top + r.height / 2};
+          })()`);
+          if (stopPt) await cdpClickPoint(session, stopPt.x, stopPt.y);
+          throw new Error('Run cancelled by user.');
+        }
+
+        await sleep(400);
+
+        const snap = await session.evaluate(`(() => {
+          ${IN_PAGE_EXTRACTORS}
+          if (location.hostname.includes('accounts.google.com')) {
+            return {blocked: 'Signed out — redirected to accounts.google.com'};
+          }
+          const captcha = document.querySelector('iframe[src*="recaptcha"], #captcha-form');
+          if (captcha && __gdmIsVisible(captcha)) {
+            return {blocked: 'CAPTCHA / human verification challenge detected in Gemini Desktop'};
+          }
+          const responses = [...document.querySelectorAll('model-response')];
+          const queryCount = document.querySelectorAll('user-query').length;
+          const generating = Boolean(__gdmFindStopButton());
+          const hasNew = responses.length > ${prevCount};
+          const latestEl = hasNew ? responses[responses.length - 1] : null;
+          const latest = latestEl ? __gdmExtractResponse(latestEl, ${Boolean(include_thoughts)}) : null;
+          const latestRaw = latestEl ? (latestEl.innerText || '').trim() : '';
+          const stoppedNotice = Boolean(
+            hasNew && !generating && !latest?.text && /停止这条回答|停止了此回答|stopped this response/i.test(latestRaw),
+          );
+          const ed = __gdmFindEditor();
+          const editorNonEmpty = Boolean((ed?.innerText || '').replace(/\\u200B/g, '').trim());
+          const sb = __gdmFindSendButton();
+          const sbRect = sb ? sb.getBoundingClientRect() : null;
+          return {
+            url: location.href,
+            model: __gdmActiveModelName(),
+            generating,
+            responseCount: responses.length,
+            hasNewQuery: queryCount > ${prevQueryCount},
+            hasNew,
+            stoppedNotice,
+            text: latest?.text || '',
+            thoughts: latest?.thoughts || '',
+            hasCopyButton: Boolean(latest?.hasCopyButton),
+            editorNonEmpty,
+            sendPoint: sbRect ? {x: sbRect.left + sbRect.width / 2, y: sbRect.top + sbRect.height / 2} : null,
+          };
+        })()`);
+
+        if (snap?.blocked) throw new Error(snap.blocked);
+        if (snap.stoppedNotice) {
+          throw new Error('Gemini response was stopped before any output was produced.');
+        }
+
+        if (snap.generating || snap.hasNew || snap.hasNewQuery) {
+          seenActivity = true;
+        }
+
+        if (!seenActivity) {
+          if (
+            !retriedSend &&
+            Date.now() - startedAt > 4000 &&
+            snap.editorNonEmpty &&
+            !snap.hasNewQuery &&
+            snap.sendPoint
+          ) {
+            retriedSend = true;
+            await cdpClickPoint(session, snap.sendPoint.x, snap.sendPoint.y);
+            continue;
+          }
+          if (Date.now() - startedAt > 15_000) {
+            throw new Error(
+              'Prompt was submitted but Gemini did not start responding within 15s. Check Gemini Desktop window.',
+            );
+          }
+          continue;
+        }
+
+        if (snap.text && runRecord) {
+          runRecord.partialText = snap.text;
+        }
+
+        if (snap.generating) {
+          stableSince = 0;
+          if (snap.text) lastText = snap.text;
+          continue;
+        }
+
+        if (snap.hasNew && snap.text) {
+          if (snap.text === lastText) {
+            if (!stableSince) stableSince = Date.now();
+            const settleNeeded = snap.hasCopyButton ? 600 : 1200;
+            if (Date.now() - stableSince >= settleNeeded) {
+              let deletedEphemeral = false;
+              if (ephemeral) {
+                const cid = extractConversationId(snap.url);
+                if (cid) {
+                  const del = await deleteConversationOnPage(session, cid).catch(() => ({ok: false}));
+                  deletedEphemeral = Boolean(del?.ok);
+                }
+                await resetToNewChat(session, resolved).catch(() => {});
+              }
+              return {
+                response: snap.text,
+                ...(include_thoughts && snap.thoughts ? {thoughts: snap.thoughts} : {}),
+                model: snap.model,
+                surface: resolved,
+                ...(modeInfo.mode && modeInfo.mode !== 'unchanged' ? {mode: modeInfo.mode} : {}),
+                ...(modeInfo.folder ? {folder: modeInfo.folder} : {}),
+                ...(attachedFiles.length > 0 ? {attached_files: attachedFiles} : {}),
+                ...(ephemeral ? {ephemeral_deleted: deletedEphemeral} : {}),
+                conversation_url: snap.url,
+                elapsed_ms: Date.now() - startedAt,
+              };
+            }
+          } else {
+            lastText = snap.text;
+            stableSince = Date.now();
+          }
+        }
+      }
+
+      throw new Error(
+        `Timed out after ${Math.round(maxWaitMs / 1000)}s waiting for Gemini response.` +
+          (lastText ? ` Partial response (${lastText.length} chars) received.` : ''),
+      );
+    },
+    {emulateFocus: true},
+  );
+}
+
+export async function askGemini(opts = {}) {
+  if (opts.async) {
+    const id = `run_${Date.now().toString(36)}_${++runSeq}`;
+    const record = {
+      id,
+      status: 'queued',
+      surface: opts.surface || 'auto',
+      startedAt: Date.now(),
+      finishedAt: null,
+      partialText: '',
+      result: null,
+      error: null,
+      cancelled: false,
+      promise: null,
+    };
+    runs.set(id, record);
+    pruneRuns();
+
+    record.promise = serialize(async () => {
+      try {
+        const res = await executeAsk(opts, record);
+        record.result = res;
+        record.status = 'completed';
+      } catch (err) {
+        record.error = err?.message || String(err);
+        record.status = record.cancelled ? 'cancelled' : 'failed';
+      } finally {
+        record.finishedAt = Date.now();
+      }
+    });
+
+    return {
+      async: true,
+      run_id: id,
+      status: record.status,
+      message: 'Started asynchronously. Poll with gemini_get_run(run_id, wait_ms: 15000) to retrieve the response.',
+    };
+  }
+
+  return serialize(() => executeAsk(opts));
+}
+
+export async function getGeminiRun({run_id, wait_ms = 0} = {}) {
+  const id = String(run_id || '').trim();
+  if (!id || !runs.has(id)) {
+    throw new Error(
+      `Unknown run_id "${id}". Known runs: ${[...runs.keys()].slice(-10).join(', ') || 'none'}`,
+    );
+  }
+  const rec = runs.get(id);
+  const wait = Math.min(30_000, Math.max(0, Number(wait_ms) || 0));
+  if (wait > 0 && (rec.status === 'queued' || rec.status === 'running') && rec.promise) {
+    await Promise.race([rec.promise, sleep(wait)]);
+  }
+
+  const elapsedMs = (rec.finishedAt || Date.now()) - rec.startedAt;
+  if (rec.status === 'completed') {
+    return {
+      run_id: rec.id,
+      status: rec.status,
+      elapsed_ms: elapsedMs,
+      ...rec.result,
+    };
+  }
+  if (rec.status === 'failed' || rec.status === 'cancelled') {
+    return {
+      run_id: rec.id,
+      status: rec.status,
+      elapsed_ms: elapsedMs,
+      error: rec.error,
+      ...(rec.partialText ? {partial_response: rec.partialText} : {}),
+    };
+  }
+  return {
+    run_id: rec.id,
+    status: rec.status,
+    surface: rec.surface,
+    elapsed_ms: elapsedMs,
+    partial_chars: rec.partialText.length,
+    ...(rec.partialText ? {partial_preview: rec.partialText.slice(-300)} : {}),
+  };
+}
+
+export async function cancelGeminiRun({run_id = '', surface = 'auto'} = {}) {
+  const id = String(run_id || '').trim();
+  if (id) {
+    const rec = runs.get(id);
+    if (!rec) throw new Error(`Unknown run_id "${id}".`);
+    rec.cancelled = true;
+    return {run_id: id, status: 'cancelling'};
+  }
+
+  // No run_id -> click Stop directly on the active surface
+  const resolved = await resolveSurface(surface);
+  return withGeminiSession(
+    resolved,
+    async session => {
+      const stopPt = await session.evaluate(`(() => {
+        ${IN_PAGE_EXTRACTORS}
+        const b = __gdmFindStopButton();
+        if (!b) return null;
+        const r = b.getBoundingClientRect();
+        return {x: r.left + r.width / 2, y: r.top + r.height / 2};
+      })()`);
+      if (!stopPt) {
+        return {surface: resolved, stopped: false, message: 'No active generation found.'};
+      }
+      await cdpClickPoint(session, stopPt.x, stopPt.y);
+      return {surface: resolved, stopped: true};
+    },
+    {emulateFocus: true},
+  );
+}

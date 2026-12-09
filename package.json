@@ -1,0 +1,26 @@
+{
+  "name": "gemini-desktop-mcp",
+  "version": "1.2.1",
+  "description": "Zero-dependency local MCP server bridging MCP hosts (Cherry Studio, Claude Desktop, Cursor, etc.) to a locally running Gemini Desktop instance via its local CDP port.",
+  "license": "MIT",
+  "type": "module",
+  "main": "server.mjs",
+  "bin": {
+    "gemini-desktop-mcp": "./server.mjs"
+  },
+  "scripts": {
+    "start": "node server.mjs"
+  },
+  "keywords": [
+    "mcp",
+    "model-context-protocol",
+    "gemini",
+    "gemini-desktop",
+    "cherry-studio",
+    "cdp",
+    "zero-dependency"
+  ],
+  "engines": {
+    "node": ">=22.0.0"
+  }
+}
