@@ -3,8 +3,10 @@ import os from 'node:os';
 import path from 'node:path';
 import {listCdpTargets, withGeminiSession} from './cdp.mjs';
 
-const DEFAULT_TIMEOUT_MS = 360_000;
-const MAX_TIMEOUT_MS = 900_000;
+const DEFAULT_TIMEOUT_MS = 600_000;
+const MAX_TIMEOUT_MS = 1_200_000;
+const QUIET_THINKING_MS = 90_000;
+const STALL_WARN_MS = 240_000;
 const PREFS_FILE = path.join(
   process.env.XDG_CONFIG_HOME || path.join(os.homedir(), '.config'),
   'gemini-desktop',
@@ -303,12 +305,17 @@ function __gdmExtractResponse(respEl, includeThoughts = false) {
   if (th) {
     thoughts = __gdmNormalizeMd(th.innerText || th.textContent || '');
   }
+  const statusEl = respEl.querySelector(
+    'model-thoughts button, [data-test-id="thoughts-header-button"], spark-thinking-steps .header, .thinking-status',
+  );
+  const statusText = statusEl ? __gdmNormalizeMd(statusEl.innerText || statusEl.textContent || '').slice(0, 120) : '';
   const copyBtn = respEl.querySelector('copy-button button, button[aria-label*="复制"], button[aria-label*="Copy"]');
   return {
     text,
     thoughts: includeThoughts ? thoughts : '',
     thoughtChars: thoughts.length,
     thoughtPreview: thoughts ? thoughts.slice(-240) : '',
+    statusText,
     hasCopyButton: Boolean(copyBtn),
   };
 }
@@ -1213,6 +1220,7 @@ async function executeAsk(opts, runRecord = null) {
     runRecord.surface = resolved;
     runRecord.status = 'running';
     runRecord.phase = 'preparing';
+    runRecord.lastProgressAt = Date.now();
   }
 
   return withGeminiSession(
@@ -1360,7 +1368,10 @@ async function executeAsk(opts, runRecord = null) {
         throw new Error(`Failed to send prompt: ${sendResult?.error || 'send button unavailable'}`);
       }
 
-      if (runRecord) runRecord.phase = 'submitting';
+      if (runRecord) {
+        runRecord.phase = 'submitting';
+        runRecord.lastProgressAt = Date.now();
+      }
       await cdpClickPoint(session, sendResult.sendPoint.x, sendResult.sendPoint.y);
 
       const prevCount = pre.prevCount;
@@ -1427,6 +1438,7 @@ async function executeAsk(opts, runRecord = null) {
             thoughts: latest?.thoughts || '',
             thoughtChars: latest?.thoughtChars || 0,
             thoughtPreview: latest?.thoughtPreview || '',
+            statusText: latest?.statusText || '',
             hasCopyButton: Boolean(latest?.hasCopyButton),
             editorNonEmpty,
             sendPoint: sbRect ? {x: sbRect.left + sbRect.width / 2, y: sbRect.top + sbRect.height / 2} : null,
@@ -1467,16 +1479,35 @@ async function executeAsk(opts, runRecord = null) {
         }
 
         if (runRecord) {
+          const nowMs = Date.now();
+          let progressed = false;
           runRecord.conversationUrl = snap.url || runRecord.conversationUrl;
           runRecord.model = snap.model || runRecord.model;
           runRecord.generating = Boolean(snap.generating);
-          if (snap.thoughtChars) runRecord.thinkingChars = snap.thoughtChars;
+          if (snap.statusText && snap.statusText !== runRecord.statusText) {
+            runRecord.statusText = snap.statusText;
+            progressed = true;
+          }
+          if (snap.thoughtChars > runRecord.thinkingChars) {
+            runRecord.thinkingChars = snap.thoughtChars;
+            progressed = true;
+          }
           if (snap.thoughtPreview) runRecord.thinkingPreview = snap.thoughtPreview;
           if (snap.text) {
+            if (snap.text.length !== runRecord.partialText.length) progressed = true;
             runRecord.partialText = snap.text;
-            runRecord.phase = 'streaming';
+            if (runRecord.phase !== 'streaming') {
+              runRecord.phase = 'streaming';
+              progressed = true;
+            }
           } else if (snap.generating) {
-            runRecord.phase = 'thinking';
+            if (runRecord.phase !== 'thinking') {
+              runRecord.phase = 'thinking';
+              progressed = true;
+            }
+          }
+          if (progressed) {
+            runRecord.lastProgressAt = nowMs;
           }
         }
 
@@ -1536,6 +1567,7 @@ async function executeAsk(opts, runRecord = null) {
 export async function askGemini(opts = {}) {
   if (opts.async) {
     const id = `run_${Date.now().toString(36)}_${++runSeq}`;
+    const now = Date.now();
     const record = {
       id,
       status: 'queued',
@@ -1543,8 +1575,10 @@ export async function askGemini(opts = {}) {
       surface: opts.surface || 'auto',
       model: '',
       conversationUrl: '',
+      statusText: '',
       generating: false,
-      startedAt: Date.now(),
+      startedAt: now,
+      lastProgressAt: now,
       finishedAt: null,
       thinkingChars: 0,
       thinkingPreview: '',
@@ -1618,13 +1652,52 @@ export async function getGeminiRun({run_id, wait_ms = 0} = {}) {
       ...(rec.partialText ? {partial_response: rec.partialText} : {}),
     };
   }
+  const idleMs = Math.max(0, Date.now() - (rec.lastProgressAt || rec.startedAt));
+  const idleSec = Math.round(idleMs / 1000);
+  let health = 'active';
+  let statusHint = '';
+
+  if (rec.status === 'queued') {
+    health = 'active';
+    statusHint = 'Waiting in local serial queue for previous run to finish.';
+  } else if (rec.phase === 'streaming') {
+    if (idleMs >= 60_000) {
+      health = 'possibly_stalled';
+      statusHint = `Output stream paused for ${idleSec}s (stop button ${rec.generating ? 'still active' : 'gone'}). Consider checking gemini_read_last or gemini_cancel_run.`;
+    } else {
+      health = 'active';
+      statusHint = `Actively streaming response (${rec.partialText.length} chars so far).`;
+    }
+  } else if (rec.phase === 'thinking') {
+    if (!rec.generating && idleMs >= 30_000) {
+      health = 'possibly_stalled';
+      statusHint = `Stop button disappeared ${idleSec}s ago without text output. Check gemini_read_last or cancel.`;
+    } else if (idleMs >= STALL_WARN_MS) {
+      health = 'possibly_stalled';
+      statusHint = `No visible thinking/output change for ${idleSec}s (stop button still active). May be genuinely stalled — consider gemini_cancel_run or inspect Gemini Desktop.`;
+    } else if (idleMs >= QUIET_THINKING_MS) {
+      health = 'thinking_quiet';
+      statusHint = `Deep thinking still active (stop button present; ${idleSec}s since last DOM update — normal for collapsed high-thinking turns).`;
+    } else {
+      health = 'active';
+      statusHint = `Thinking in progress (stop button active${rec.statusText ? `: ${rec.statusText}` : ''}).`;
+    }
+  } else {
+    health = idleMs >= 60_000 ? 'possibly_stalled' : 'active';
+    statusHint = `Phase: ${rec.phase} (${idleSec}s since last update).`;
+  }
+
   return {
     run_id: rec.id,
     status: rec.status,
     phase: rec.phase,
+    health,
+    status_hint: statusHint,
+    idle_seconds: idleSec,
     surface: rec.surface,
     ...(rec.model ? {model: rec.model} : {}),
     ...(rec.conversationUrl ? {conversation_url: rec.conversationUrl} : {}),
+    ...(rec.statusText ? {ui_status: rec.statusText} : {}),
     generating: rec.generating,
     elapsed_ms: elapsedMs,
     thinking_chars: rec.thinkingChars,

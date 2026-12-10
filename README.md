@@ -51,8 +51,8 @@ Add a **STDIO** MCP server in Cherry Studio (or any MCP-compatible host):
 
 | Tool | Description |
 | --- | --- |
-| `gemini_ask` | Send a prompt and return the Markdown reply. Supports `model`, `thinking_level` (Chat mode only), `mode` (`chat`/`task`), `folder`, `files` (absolute paths), `new_chat`, `conversation_url`, `ephemeral`, `async`, `include_thoughts`, `surface` (`auto`/`mini`/`main`), and `timeout_ms`. |
-| `gemini_get_run` | Poll an asynchronous `gemini_ask(async: true)` run with optional long-polling (`wait_ms`, up to 30000 ms). |
+| `gemini_ask` | Send a prompt and return the Markdown reply. Supports `model`, `thinking_level` (Chat mode only), `mode` (`chat`/`task`), `folder`, `files` (absolute paths), `new_chat`, `conversation_url`, `ephemeral`, `async`, `include_thoughts`, `surface` (`auto`/`mini`/`main`), and `timeout_ms` (default 600s / 10 min, max 1200s). |
+| `gemini_get_run` | Poll an asynchronous `gemini_ask(async: true)` run with optional long-polling (`wait_ms`, up to 30000 ms). Reports live `phase`, `health` (`active` / `thinking_quiet` / `possibly_stalled`), `idle_seconds`, `status_hint`, `thinking_chars`, and partial/final output. |
 | `gemini_cancel_run` | Cancel an active async run by `run_id`, or stop the current generation on the active surface. |
 | `gemini_list_models` | Read live models and thinking levels from Gemini Desktop's mode selector menu. |
 | `gemini_set_model` | Persist default `model` and/or `thinking_level` to `~/.config/gemini-desktop/mcp-prefs.json` and switch immediately without sending a message. |
