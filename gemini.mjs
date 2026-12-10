@@ -3,8 +3,8 @@ import os from 'node:os';
 import path from 'node:path';
 import {listCdpTargets, withGeminiSession} from './cdp.mjs';
 
-const DEFAULT_TIMEOUT_MS = 180_000;
-const MAX_TIMEOUT_MS = 600_000;
+const DEFAULT_TIMEOUT_MS = 360_000;
+const MAX_TIMEOUT_MS = 900_000;
 const PREFS_FILE = path.join(
   process.env.XDG_CONFIG_HOME || path.join(os.homedir(), '.config'),
   'gemini-desktop',
@@ -299,16 +299,16 @@ function __gdmExtractResponse(respEl, includeThoughts = false) {
     }
   }
   let thoughts = '';
-  if (includeThoughts) {
-    const th = respEl.querySelector('model-thoughts, [data-test-id="model-thoughts"], spark-thinking-steps');
-    if (th) {
-      thoughts = __gdmNormalizeMd(th.innerText || th.textContent || '');
-    }
+  const th = respEl.querySelector('model-thoughts, [data-test-id="model-thoughts"], spark-thinking-steps');
+  if (th) {
+    thoughts = __gdmNormalizeMd(th.innerText || th.textContent || '');
   }
   const copyBtn = respEl.querySelector('copy-button button, button[aria-label*="复制"], button[aria-label*="Copy"]');
   return {
     text,
-    thoughts,
+    thoughts: includeThoughts ? thoughts : '',
+    thoughtChars: thoughts.length,
+    thoughtPreview: thoughts ? thoughts.slice(-240) : '',
     hasCopyButton: Boolean(copyBtn),
   };
 }
@@ -519,12 +519,13 @@ async function openModelMenuAndRead(session) {
   await sleep(350);
 
   const rawItems = await session.evaluate(`(() => {
-    const items = [...document.querySelectorAll('.cdk-overlay-pane [role="menuitem"], .cdk-overlay-pane [role="menuitemradio"], .cdk-overlay-pane button.mat-mdc-menu-item')];
+    const items = [...document.querySelectorAll('.cdk-overlay-pane [role="menuitem"], .cdk-overlay-pane [role="menuitemradio"], .cdk-overlay-pane button.mat-mdc-menu-item, .cdk-overlay-pane [role="option"]')];
     return items.map(el => {
       const r = el.getBoundingClientRect();
       const text = (el.innerText || el.textContent || '').replace(/\\s+/g, ' ').trim();
       const selected =
         el.getAttribute('aria-checked') === 'true' ||
+        el.getAttribute('aria-selected') === 'true' ||
         el.classList.contains('is-selected') ||
         Boolean(el.querySelector('[fonticon="check"], [data-mat-icon-name="check"]'));
       return {
@@ -544,7 +545,7 @@ async function openModelMenuAndRead(session) {
       inThinkingSection = true;
       continue;
     }
-    if (inThinkingSection || /^(低|中|高|Low|Medium|High)\b/i.test(item.text)) {
+    if (inThinkingSection || /^(?:低|中|高)(?:[\s·,，]|$)|^(?:low|medium|high)\b/i.test(item.text)) {
       thinkingLevels.push(item);
     } else {
       models.push(item);
@@ -762,7 +763,7 @@ async function attachLocalFiles(session, filePaths) {
   }
 
   await session.send('DOM.enable');
-  const doc = await session.send('DOM.getDocument', {depth: -1, pierce: true});
+  const doc = await session.send('DOM.getDocument', {depth: 1});
   const rootId = doc?.root?.nodeId;
   if (!rootId) throw new Error('Failed to get DOM root for file upload');
 
@@ -938,7 +939,7 @@ async function fetchQuotaOnPage(session) {
 
 // --- Surface Resolution ---
 
-async function resolveSurface(requestedSurface, {requireMain = false} = {}) {
+async function resolveSurface(requestedSurface, {requireMain = false, preferMain = false} = {}) {
   const {targets} = await listCdpTargets();
   const pages = targets.filter(
     t => t && t.type === 'page' && typeof t.url === 'string' && t.url.includes('gemini.google.com'),
@@ -964,6 +965,11 @@ async function resolveSurface(requestedSurface, {requireMain = false} = {}) {
   if (requestedSurface === 'mini') {
     if (hasMini) return 'mini';
     if (hasMain) return 'main';
+  }
+
+  // Heavy requests (file attachments, long prompts, high thinking) are far more reliable on main when open
+  if (preferMain && hasMain) {
+    return 'main';
   }
 
   // 'auto': prefer hydrated mini so we don't disturb main window; fall back to main
@@ -1194,13 +1200,19 @@ async function executeAsk(opts, runRecord = null) {
   const effectiveThinking = normalizeThinkingLevel(thinking_level || prefs.default_thinking_level || '');
   const wantMode = folder ? 'task' : String(mode || '').trim().toLowerCase();
   const requireMain = wantMode === 'task' || Boolean(folder) || Boolean(conversation_url);
+  const preferMain = Boolean(
+    (Array.isArray(files) && files.length > 0) ||
+      cleanPrompt.length > 800 ||
+      effectiveThinking === 'high',
+  );
   const needNewChat = Boolean(new_chat || wantMode === 'task' || folder || ephemeral);
   const maxWaitMs = Math.min(MAX_TIMEOUT_MS, Math.max(15_000, Number(timeout_ms) || DEFAULT_TIMEOUT_MS));
 
-  const resolved = await resolveSurface(surface, {requireMain});
+  const resolved = await resolveSurface(surface, {requireMain, preferMain});
   if (runRecord) {
     runRecord.surface = resolved;
     runRecord.status = 'running';
+    runRecord.phase = 'preparing';
   }
 
   return withGeminiSession(
@@ -1348,6 +1360,7 @@ async function executeAsk(opts, runRecord = null) {
         throw new Error(`Failed to send prompt: ${sendResult?.error || 'send button unavailable'}`);
       }
 
+      if (runRecord) runRecord.phase = 'submitting';
       await cdpClickPoint(session, sendResult.sendPoint.x, sendResult.sendPoint.y);
 
       const prevCount = pre.prevCount;
@@ -1358,6 +1371,9 @@ async function executeAsk(opts, runRecord = null) {
       let seenActivity = false;
       let retriedSend = false;
       let lastText = '';
+      let lastUrl = '';
+      let lastGenerating = false;
+      let lastThoughtChars = 0;
       let stableSince = 0;
 
       // 7. Poll until generation finishes (or cancelled)
@@ -1409,6 +1425,8 @@ async function executeAsk(opts, runRecord = null) {
             stoppedNotice,
             text: latest?.text || '',
             thoughts: latest?.thoughts || '',
+            thoughtChars: latest?.thoughtChars || 0,
+            thoughtPreview: latest?.thoughtPreview || '',
             hasCopyButton: Boolean(latest?.hasCopyButton),
             editorNonEmpty,
             sendPoint: sbRect ? {x: sbRect.left + sbRect.width / 2, y: sbRect.top + sbRect.height / 2} : null,
@@ -1419,6 +1437,10 @@ async function executeAsk(opts, runRecord = null) {
         if (snap.stoppedNotice) {
           throw new Error('Gemini response was stopped before any output was produced.');
         }
+
+        lastUrl = snap.url || lastUrl;
+        lastGenerating = Boolean(snap.generating);
+        lastThoughtChars = snap.thoughtChars || lastThoughtChars;
 
         if (snap.generating || snap.hasNew || snap.hasNewQuery) {
           seenActivity = true;
@@ -1436,16 +1458,26 @@ async function executeAsk(opts, runRecord = null) {
             await cdpClickPoint(session, snap.sendPoint.x, snap.sendPoint.y);
             continue;
           }
-          if (Date.now() - startedAt > 15_000) {
+          if (Date.now() - startedAt > 20_000) {
             throw new Error(
-              'Prompt was submitted but Gemini did not start responding within 15s. Check Gemini Desktop window.',
+              'Prompt was submitted but Gemini did not start responding within 20s. Check Gemini Desktop window.',
             );
           }
           continue;
         }
 
-        if (snap.text && runRecord) {
-          runRecord.partialText = snap.text;
+        if (runRecord) {
+          runRecord.conversationUrl = snap.url || runRecord.conversationUrl;
+          runRecord.model = snap.model || runRecord.model;
+          runRecord.generating = Boolean(snap.generating);
+          if (snap.thoughtChars) runRecord.thinkingChars = snap.thoughtChars;
+          if (snap.thoughtPreview) runRecord.thinkingPreview = snap.thoughtPreview;
+          if (snap.text) {
+            runRecord.partialText = snap.text;
+            runRecord.phase = 'streaming';
+          } else if (snap.generating) {
+            runRecord.phase = 'thinking';
+          }
         }
 
         if (snap.generating) {
@@ -1489,8 +1521,12 @@ async function executeAsk(opts, runRecord = null) {
       }
 
       throw new Error(
-        `Timed out after ${Math.round(maxWaitMs / 1000)}s waiting for Gemini response.` +
-          (lastText ? ` Partial response (${lastText.length} chars) received.` : ''),
+        `Timed out after ${Math.round(maxWaitMs / 1000)}s waiting for Gemini response` +
+          ` (surface=${resolved}, still_generating=${lastGenerating}, thinking_chars=${lastThoughtChars}` +
+          (lastUrl ? `, url=${lastUrl}` : '') +
+          ').' +
+          (lastText ? ` Partial response (${lastText.length} chars) received.` : '') +
+          ` If Gemini finishes shortly, call gemini_read_last(surface: "${resolved}") to retrieve it.`,
       );
     },
     {emulateFocus: true},
@@ -1503,9 +1539,15 @@ export async function askGemini(opts = {}) {
     const record = {
       id,
       status: 'queued',
+      phase: 'queued',
       surface: opts.surface || 'auto',
+      model: '',
+      conversationUrl: '',
+      generating: false,
       startedAt: Date.now(),
       finishedAt: null,
+      thinkingChars: 0,
+      thinkingPreview: '',
       partialText: '',
       result: null,
       error: null,
@@ -1519,6 +1561,7 @@ export async function askGemini(opts = {}) {
       try {
         const res = await executeAsk(opts, record);
         record.result = res;
+        record.phase = 'done';
         record.status = 'completed';
       } catch (err) {
         record.error = err?.message || String(err);
@@ -1565,16 +1608,27 @@ export async function getGeminiRun({run_id, wait_ms = 0} = {}) {
     return {
       run_id: rec.id,
       status: rec.status,
+      surface: rec.surface,
+      phase: rec.phase,
+      ...(rec.model ? {model: rec.model} : {}),
+      ...(rec.conversationUrl ? {conversation_url: rec.conversationUrl} : {}),
       elapsed_ms: elapsedMs,
       error: rec.error,
+      ...(rec.thinkingChars ? {thinking_chars: rec.thinkingChars} : {}),
       ...(rec.partialText ? {partial_response: rec.partialText} : {}),
     };
   }
   return {
     run_id: rec.id,
     status: rec.status,
+    phase: rec.phase,
     surface: rec.surface,
+    ...(rec.model ? {model: rec.model} : {}),
+    ...(rec.conversationUrl ? {conversation_url: rec.conversationUrl} : {}),
+    generating: rec.generating,
     elapsed_ms: elapsedMs,
+    thinking_chars: rec.thinkingChars,
+    ...(rec.thinkingPreview ? {thinking_preview: rec.thinkingPreview} : {}),
     partial_chars: rec.partialText.length,
     ...(rec.partialText ? {partial_preview: rec.partialText.slice(-300)} : {}),
   };

@@ -14,7 +14,7 @@ import {
 
 const SERVER_INFO = {
   name: 'gemini-desktop-mcp',
-  version: '1.2.1',
+  version: '1.3.0',
 };
 
 const SUPPORTED_PROTOCOLS = new Set(['2024-11-05', '2025-03-26', '2025-06-18']);
@@ -25,7 +25,7 @@ const SERVER_INSTRUCTIONS = [
   'Recommended usage & rules:',
   '1. Call gemini_status first to verify connectivity, active surfaces, and 5h/weekly quota. Use gemini_list_models to inspect available models and thinking levels, and gemini_set_model to persist defaults.',
   '2. For one-off lookups or reviews, pass ephemeral: true so the temporary chat is deleted from history automatically. For multi-turn work, keep and pass back the returned conversation_url.',
-  '3. For deep reasoning, high thinking levels, or Task mode, pass async: true to avoid MCP client timeouts, then poll with gemini_get_run(run_id, wait_ms: 15000). Use gemini_cancel_run if needed.',
+  '3. For deep reasoning, high thinking levels, or Task mode, pass async: true (default timeout is 360s, max 900s) and poll with gemini_get_run(run_id, wait_ms: 20000). During thinking, gemini_get_run reports phase="thinking" and thinking_chars; if a run ever times out while still generating, check gemini_read_last(surface) before retrying so you do not re-run a finished reply.',
   '4. To inspect local images, PDFs, or large source files, pass absolute paths via files: ["/abs/path/..."] instead of pasting large blobs into the prompt.',
   '5. For multi-step local workspace tasks inside connected folders, pass mode: "task" and folder (requires the Gemini main window to be open or minimized; note that Task mode does NOT support manual thinking_level — Gemini manages reasoning depth automatically in Task mode).',
   '6. Keep usage serialized and low-frequency; do not spam concurrent requests.',
@@ -113,8 +113,8 @@ const TOOLS = [
         },
         timeout_ms: {
           type: 'number',
-          description: 'Max milliseconds to wait for completion (default: 180000, max: 600000).',
-          default: 180000,
+          description: 'Max milliseconds to wait for completion (default: 360000, max: 900000).',
+          default: 360000,
         },
       },
       required: ['prompt'],
