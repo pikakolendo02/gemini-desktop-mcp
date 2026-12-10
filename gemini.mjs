@@ -67,10 +67,30 @@ function savePrefs(patch) {
 function normalizeThinkingLevel(raw) {
   const v = String(raw || '').trim().toLowerCase();
   if (!v) return '';
+  // Match exact or leading token first so sublabels like "低 快速、高效" never false-match "高" (高效)
+  const head = v.split(/[\s·,，(（]/, 1)[0];
+  if (head === '低' || head === 'low') return 'low';
+  if (head === '中' || head === 'medium' || head === 'med') return 'medium';
+  if (head === '高' || head === 'high') return 'high';
   for (const [canonical, aliases] of Object.entries(THINKING_ALIASES)) {
-    if (aliases.some(a => v === a || v.includes(a))) return canonical;
+    if (aliases.some(a => v === a || v.startsWith(a))) return canonical;
   }
   return v;
+}
+
+function parseModelPill(rawPill) {
+  const raw = String(rawPill || '').replace(/\s+/g, ' ').trim();
+  if (!raw) return {raw: '', model: '', thinking: ''};
+  // Examples: "Neon 高", "Hydrogen 中", "Hydrogen中", "Neon High", "Neon", "自动"
+  const m = raw.match(/^(.*?)(?:\s+(低|中|高|low|medium|high)|(低|中|高))$/i);
+  if (m) {
+    const model = (m[1] || '').trim();
+    const badge = (m[2] || m[3] || '').trim();
+    if (model && badge) {
+      return {raw, model, thinking: normalizeThinkingLevel(badge)};
+    }
+  }
+  return {raw, model: raw, thinking: ''};
 }
 
 function pruneRuns() {
@@ -377,9 +397,9 @@ function __gdmFindEditor() {
 
 function __gdmActiveModelName() {
   const btn = document.querySelector(
-    'bard-mode-switcher button, [data-test-id="bard-mode-menu-button"], button.input-area-switch',
+    'bard-mode-switcher [data-test-id="bard-mode-menu-button"], [data-test-id="bard-mode-menu-button"], bard-mode-switcher button, button.input-area-switch',
   );
-  return (btn?.innerText || btn?.getAttribute('aria-label') || '').trim();
+  return (btn?.innerText || btn?.getAttribute('aria-label') || '').replace(/\\s+/g, ' ').trim();
 }
 
 function __gdmIsTaskModeActive() {
@@ -481,13 +501,36 @@ async function resetToNewChat(session, surface) {
     return null;
   })()`);
   if (newChatPoint) {
-    await cdpClickPoint(session, newChatPoint.x, newChatPoint.y);
-    for (let i = 0; i < 16; i++) {
-      await sleep(250);
+    // Try fast DOM click first (10ms even on hidden /mini); fall back to CDP click if needed
+    await session.evaluate(`(() => {
+      ${IN_PAGE_EXTRACTORS}
+      const selectors = [
+        'button[aria-label*="发起新对话"]',
+        'button[aria-label*="新对话"]',
+        'a[aria-label*="发起新对话"]',
+        'a[aria-label*="新对话"]',
+        'button[aria-label*="New chat"]',
+        'a[aria-label*="New chat"]',
+        '[data-test-id="new-chat-button"]',
+      ];
+      for (const sel of selectors) {
+        const el = document.querySelector(sel);
+        if (el && __gdmIsVisible(el)) {
+          el.click();
+          return true;
+        }
+      }
+      return false;
+    })()`);
+    for (let i = 0; i < 12; i++) {
+      await sleep(150);
       const afterCount = await session.evaluate(`document.querySelectorAll('model-response').length`);
       if (afterCount === 0) {
         const url = await session.evaluate('location.href');
         return {url, reset: true};
+      }
+      if (i === 4) {
+        await cdpClickPoint(session, newChatPoint.x, newChatPoint.y);
       }
     }
   }
@@ -505,127 +548,312 @@ async function resetToNewChat(session, surface) {
 
 // --- Model & Thinking Level Inspection / Switching ---
 
-async function openModelMenuAndRead(session) {
-  const pre = await session.evaluate(`(() => {
-    ${IN_PAGE_EXTRACTORS}
-    const btn = document.querySelector(
-      'bard-mode-switcher button, [data-test-id="bard-mode-menu-button"], button.input-area-switch',
+async function closeModelMenu(session) {
+  const hadMenu = await session.evaluate(`(() => {
+    const hasMenu = Boolean(document.querySelector('.cdk-overlay-pane gem-menu, .cdk-overlay-pane [data-test-id="gem-mode-menu"]'));
+    if (!hasMenu) return false;
+    const shield = document.querySelector('.cdk-overlay-pane .popover-click-shield, .cdk-overlay-backdrop');
+    if (shield instanceof HTMLElement) shield.click();
+    return true;
+  })()`);
+  if (!hadMenu) return;
+  for (let i = 0; i < 12; i++) {
+    await sleep(60);
+    const stillOpen = await session.evaluate(
+      `Boolean(document.querySelector('.cdk-overlay-pane gem-menu, .cdk-overlay-pane [data-test-id="gem-mode-menu"]'))`,
     );
-    if (!btn || !__gdmIsVisible(btn)) return null;
-    const r = btn.getBoundingClientRect();
+    if (!stillOpen) return;
+    if (i === 4) {
+      await cdpPressEscape(session);
+    }
+  }
+}
+
+async function readOpenModelMenu(session) {
+  const raw = await session.evaluate(`(() => {
+    ${IN_PAGE_EXTRACTORS}
+    const items = [...document.querySelectorAll('.cdk-overlay-pane [role="menuitem"], .cdk-overlay-pane [role="menuitemradio"], .cdk-overlay-pane button.mat-mdc-menu-item, .cdk-overlay-pane [role="option"]')];
+    const triggerEl = document.querySelector('.cdk-overlay-pane [value="thinking_level"]');
+    const ctrlId = triggerEl?.getAttribute('aria-controls') || '';
+    const subMenuEl = ctrlId ? document.getElementById(ctrlId) : null;
+    const triggerRect = triggerEl ? triggerEl.getBoundingClientRect() : null;
     return {
       activeModel: __gdmActiveModelName(),
-      btnPoint: {x: r.left + r.width / 2, y: r.top + r.height / 2},
+      hasThinkingTrigger: Boolean(triggerEl),
+      thinkingExpanded: triggerEl?.getAttribute('aria-expanded') === 'true',
+      thinkingTriggerPoint: triggerRect && triggerRect.width > 0
+        ? {x: triggerRect.left + triggerRect.width / 2, y: triggerRect.top + triggerRect.height / 2}
+        : null,
+      items: items.map(el => {
+        const r = el.getBoundingClientRect();
+        const label = (el.querySelector('.label-container .label, .mode-title, .label')?.textContent || '').trim();
+        const sublabel = (el.querySelector('.label-container .sublabel, .sublabel')?.textContent || '').trim();
+        const text = (label && sublabel ? label + ' ' + sublabel : (el.innerText || el.textContent || '')).replace(/\\s+/g, ' ').trim();
+        const jslog = el.getAttribute('jslog') || '';
+        const modeId = el.getAttribute('data-mode-id') || '';
+        const isThinkingTrigger = el.getAttribute('value') === 'thinking_level';
+        const isThinkingOpt = !isThinkingTrigger && (
+          jslog.startsWith('323336;') ||
+          Boolean(el.closest('[value="thinking_level"]')) ||
+          Boolean(subMenuEl && subMenuEl.contains(el))
+        );
+        const locked =
+          el.getAttribute('aria-disabled') === 'true' ||
+          el.classList.contains('disabled') ||
+          modeId.startsWith('upsell_') ||
+          Boolean(el.querySelector('[fonticon="lock"], [data-mat-icon-name="lock"]'));
+        const selected =
+          el.getAttribute('aria-checked') === 'true' ||
+          el.getAttribute('aria-selected') === 'true' ||
+          el.classList.contains('selected') ||
+          el.classList.contains('is-selected') ||
+          Boolean(el.querySelector('[fonticon="check"], [data-mat-icon-name="check"]'));
+        return {
+          text,
+          label,
+          sublabel,
+          modeId,
+          isThinkingTrigger,
+          isThinkingOpt,
+          locked,
+          selected,
+          visible: r.width > 0 && r.height > 0,
+          point: {x: r.left + r.width / 2, y: r.top + r.height / 2},
+        };
+      }).filter(x => x.text),
     };
-  })()`);
-  if (!pre) {
-    throw new Error('Model switcher button not found on the current Gemini surface.');
-  }
-
-  await cdpClickPoint(session, pre.btnPoint.x, pre.btnPoint.y);
-  await sleep(350);
-
-  const rawItems = await session.evaluate(`(() => {
-    const items = [...document.querySelectorAll('.cdk-overlay-pane [role="menuitem"], .cdk-overlay-pane [role="menuitemradio"], .cdk-overlay-pane button.mat-mdc-menu-item, .cdk-overlay-pane [role="option"]')];
-    return items.map(el => {
-      const r = el.getBoundingClientRect();
-      const text = (el.innerText || el.textContent || '').replace(/\\s+/g, ' ').trim();
-      const selected =
-        el.getAttribute('aria-checked') === 'true' ||
-        el.getAttribute('aria-selected') === 'true' ||
-        el.classList.contains('is-selected') ||
-        Boolean(el.querySelector('[fonticon="check"], [data-mat-icon-name="check"]'));
-      return {
-        text,
-        selected,
-        point: {x: r.left + r.width / 2, y: r.top + r.height / 2},
-      };
-    }).filter(x => x.text);
   })()`);
 
   const models = [];
   const thinkingLevels = [];
   let inThinkingSection = false;
 
-  for (const item of rawItems) {
-    if (/^(思考等级|思考等級|Thinking level)$/i.test(item.text)) {
+  for (const item of raw.items) {
+    if (item.isThinkingTrigger || /^(思考等级|思考等級|Thinking level)$/i.test(item.text)) {
       inThinkingSection = true;
       continue;
     }
-    if (inThinkingSection || /^(?:低|中|高)(?:[\s·,，]|$)|^(?:low|medium|high)\b/i.test(item.text)) {
-      thinkingLevels.push(item);
+    if (item.isThinkingOpt || inThinkingSection || /^(?:低|中|高)(?:[\s·,，]|$)|^(?:low|medium|high)\b/i.test(item.text)) {
+      thinkingLevels.push({
+        ...item,
+        canonical: normalizeThinkingLevel(item.label || item.text),
+      });
     } else {
       models.push(item);
     }
   }
 
   return {
-    activeModel: pre.activeModel,
+    activeModel: raw.activeModel,
+    hasThinkingTrigger: raw.hasThinkingTrigger,
+    thinkingExpanded: raw.thinkingExpanded,
+    thinkingTriggerPoint: raw.thinkingTriggerPoint,
     models,
     thinkingLevels,
   };
 }
 
+async function openModelMenuAndRead(session, {expandThinking = false} = {}) {
+  const alreadyOpen = await session.evaluate(`(() => {
+    const m = document.querySelector('.cdk-overlay-pane gem-menu[data-visible="true"], .cdk-overlay-pane [data-test-id="gem-mode-menu"]');
+    if (!m) return false;
+    const r = m.getBoundingClientRect();
+    return r.width > 0 && r.height > 0 && Boolean(m.querySelector('[role="menuitemradio"]'));
+  })()`);
+
+  if (!alreadyOpen) {
+    // Wait briefly if a previous overlay is mid-detach
+    await closeModelMenu(session);
+    // Fast DOM click works in ~5ms even on hidden /mini windows; fall back to CDP click if needed
+    const opened = await session.evaluate(`(() => {
+      ${IN_PAGE_EXTRACTORS}
+      const btn = document.querySelector(
+        '[data-test-id="bard-mode-menu-button"] button, [data-test-id="bard-mode-menu-button"], bard-mode-switcher button, button.input-area-switch',
+      );
+      if (!btn || !__gdmIsVisible(btn)) return null;
+      const r = btn.getBoundingClientRect();
+      btn.click();
+      return {x: r.left + r.width / 2, y: r.top + r.height / 2};
+    })()`);
+    if (!opened) {
+      throw new Error('Model switcher button not found on the current Gemini surface.');
+    }
+
+    let menuVisible = false;
+    for (let i = 0; i < 10; i++) {
+      await sleep(60);
+      menuVisible = await session.evaluate(`(() => {
+        const m = document.querySelector('.cdk-overlay-pane gem-menu[data-visible="true"], .cdk-overlay-pane [data-test-id="gem-mode-menu"]');
+        if (!m) return false;
+        const r = m.getBoundingClientRect();
+        return r.width > 0 && r.height > 0 && Boolean(m.querySelector('[role="menuitemradio"]'));
+      })()`);
+      if (menuVisible) break;
+      if (i === 4) {
+        await session.evaluate(`(() => {
+          const btn = document.querySelector(
+            '[data-test-id="bard-mode-menu-button"] button, [data-test-id="bard-mode-menu-button"], bard-mode-switcher button, button.input-area-switch',
+          );
+          btn?.click();
+        })()`);
+      }
+    }
+    if (!menuVisible) {
+      await cdpClickPoint(session, opened.x, opened.y);
+      await sleep(300);
+    }
+  }
+
+  let menu = await readOpenModelMenu(session);
+
+  if (expandThinking && menu.hasThinkingTrigger && !menu.thinkingLevels.some(x => x.visible)) {
+    await session.evaluate(`(() => {
+      const tl = document.querySelector('.cdk-overlay-pane [value="thinking_level"]');
+      if (!tl) return false;
+      tl.dispatchEvent(new MouseEvent('mouseenter', {bubbles: true}));
+      tl.click();
+      return true;
+    })()`);
+    for (let i = 0; i < 10; i++) {
+      await sleep(70);
+      menu = await readOpenModelMenu(session);
+      if (menu.thinkingLevels.some(x => x.visible)) break;
+    }
+    if (!menu.thinkingLevels.some(x => x.visible) && menu.thinkingTriggerPoint) {
+      await cdpClickPoint(session, menu.thinkingTriggerPoint.x, menu.thinkingTriggerPoint.y);
+      await sleep(250);
+      menu = await readOpenModelMenu(session);
+    }
+  }
+
+  return menu;
+}
+
 async function applyModelAndThinking(session, requestedModel, requestedThinking) {
   const wantModel = String(requestedModel || '').trim();
   const wantThinking = normalizeThinkingLevel(requestedThinking);
-  if (!wantModel && !wantThinking) {
-    return {
-      active_model: await session.evaluate(`(() => { ${IN_PAGE_EXTRACTORS} return __gdmActiveModelName(); })()`),
-    };
-  }
 
   let selectedModelText = '';
   let selectedThinkingText = '';
+  let verifiedThinking = '';
 
   if (wantModel) {
     const menu = await openModelMenuAndRead(session);
     const wantedLower = wantModel.toLowerCase();
     const match = menu.models.find(m => m.text.toLowerCase().includes(wantedLower));
     if (!match) {
-      await cdpPressEscape(session);
+      await closeModelMenu(session);
       throw new Error(
-        `Model "${wantModel}" not found. Available models: ${menu.models.map(m => m.text).join(' | ') || 'none'}`,
+        `Model "${wantModel}" not found. Available models: ${menu.models.map(m => m.text + (m.locked ? ' [locked]' : '')).join(' | ') || 'none'}`,
       );
     }
+    if (match.locked) {
+      await closeModelMenu(session);
+      throw new Error(`Model "${match.text}" is locked on the current Gemini subscription.`);
+    }
     selectedModelText = match.text;
-    if (match.selected) {
-      await cdpPressEscape(session);
-    } else {
-      await cdpClickPoint(session, match.point.x, match.point.y);
-      await sleep(300);
+    if (!match.selected) {
+      const clicked = await session.evaluate(`(() => {
+        const modeId = ${JSON.stringify(match.modeId || '')};
+        let target = modeId ? document.querySelector('.cdk-overlay-pane gem-menu-item[data-mode-id="' + modeId + '"]') : null;
+        if (!target) {
+          const wanted = ${JSON.stringify(wantedLower)};
+          const items = [...document.querySelectorAll('.cdk-overlay-pane [role="menuitemradio"]')];
+          target = items.find(el => (el.innerText || el.textContent || '').toLowerCase().includes(wanted));
+        }
+        if (!target) return false;
+        target.click();
+        return true;
+      })()`);
+      if (!clicked && match.visible) {
+        await cdpClickPoint(session, match.point.x, match.point.y);
+      }
+      await sleep(280);
+      await closeModelMenu(session);
+    } else if (!wantThinking) {
+      await closeModelMenu(session);
     }
   }
 
   if (wantThinking) {
-    const menu = await openModelMenuAndRead(session);
-    if (menu.thinkingLevels.length === 0) {
-      await cdpPressEscape(session);
-    } else {
+    const menu = await openModelMenuAndRead(session, {expandThinking: true});
+    if (menu.thinkingLevels.length > 0) {
       const aliases = THINKING_ALIASES[wantThinking] || [wantThinking];
-      const match = menu.thinkingLevels.find(lvl => {
-        const low = lvl.text.toLowerCase();
-        return aliases.some(a => low.startsWith(a) || low.includes(a));
-      });
+      const match =
+        menu.thinkingLevels.find(lvl => lvl.canonical === wantThinking) ||
+        menu.thinkingLevels.find(lvl => {
+          const lbl = (lvl.label || lvl.text).toLowerCase().trim();
+          return aliases.some(a => lbl === a || lbl.startsWith(a));
+        });
       if (!match) {
-        await cdpPressEscape(session);
+        await closeModelMenu(session);
         throw new Error(
           `Thinking level "${requestedThinking}" not found. Available levels: ${menu.thinkingLevels.map(l => l.text).join(' | ')}`,
         );
       }
       selectedThinkingText = match.text;
       if (match.selected) {
-        await cdpPressEscape(session);
+        verifiedThinking = match.canonical || wantThinking;
+        await closeModelMenu(session);
       } else {
-        await cdpClickPoint(session, match.point.x, match.point.y);
-        await sleep(300);
+        const clicked = await session.evaluate(`(() => {
+          const wantLabel = ${JSON.stringify(match.label || '')};
+          const items = [...document.querySelectorAll('.cdk-overlay-pane gem-menu-item[role="menuitemradio"]')]
+            .filter(el => (el.getAttribute('jslog') || '').startsWith('323336;') || Boolean(el.closest('[value="thinking_level"]')));
+          const target = items.find(el => (el.querySelector('.label')?.textContent || '').trim() === wantLabel);
+          if (!target) return false;
+          target.click();
+          return true;
+        })()`);
+        if (!clicked && match.visible) {
+          await cdpClickPoint(session, match.point.x, match.point.y);
+        }
+        await sleep(280);
+        await closeModelMenu(session);
+
+        // Verify the thinking level actually switched
+        const checkPill = parseModelPill(
+          await session.evaluate(`(() => { ${IN_PAGE_EXTRACTORS} return __gdmActiveModelName(); })()`),
+        );
+        if (checkPill.thinking === wantThinking) {
+          verifiedThinking = wantThinking;
+        } else {
+          const verifyMenu = await openModelMenuAndRead(session, {expandThinking: false});
+          const activeOpt = verifyMenu.thinkingLevels.find(l => l.selected);
+          verifiedThinking = activeOpt?.canonical || '';
+          await closeModelMenu(session);
+          if (verifiedThinking && verifiedThinking !== wantThinking) {
+            throw new Error(
+              `Requested thinking_level="${wantThinking}" but Gemini remained on "${verifiedThinking}" (${activeOpt?.text || 'unknown'}).`,
+            );
+          }
+        }
+      }
+    } else {
+      await closeModelMenu(session);
+    }
+  }
+
+  // Always determine active model & verified thinking level for self-reporting
+  const rawPill = await session.evaluate(`(() => { ${IN_PAGE_EXTRACTORS} return __gdmActiveModelName(); })()`);
+  const parsedPill = parseModelPill(rawPill);
+  if (!verifiedThinking) {
+    if (parsedPill.thinking) {
+      verifiedThinking = parsedPill.thinking;
+    } else {
+      // Pill omits default level badge (e.g. "low") — read exact selected thinking item quickly
+      const inspectMenu = await openModelMenuAndRead(session, {expandThinking: false}).catch(() => null);
+      if (inspectMenu) {
+        const activeOpt = inspectMenu.thinkingLevels.find(l => l.selected);
+        verifiedThinking = activeOpt?.canonical || '';
+        await closeModelMenu(session);
       }
     }
   }
 
-  const activeModel = await session.evaluate(`(() => { ${IN_PAGE_EXTRACTORS} return __gdmActiveModelName(); })()`);
   return {
-    active_model: activeModel,
+    active_model: parsedPill.model || rawPill,
+    ...(verifiedThinking ? {active_thinking_level: verifiedThinking} : {}),
     ...(selectedModelText ? {matched_model: selectedModelText} : {}),
     ...(selectedThinkingText ? {matched_thinking_level: selectedThinkingText} : {}),
   };
@@ -1018,7 +1246,7 @@ export async function getGeminiStatus() {
             url: location.href,
             title: document.title,
             visibility: document.visibilityState,
-            model: __gdmActiveModelName(),
+            model_raw: __gdmActiveModelName(),
             task_mode: __gdmIsTaskModeActive(),
             generating: Boolean(__gdmFindStopButton()),
             response_count: document.querySelectorAll('model-response').length,
@@ -1028,7 +1256,13 @@ export async function getGeminiStatus() {
         if (!quota) {
           quota = await fetchQuotaOnPage(session);
         }
-        return info;
+        const parsed = parseModelPill(info.model_raw);
+        const {model_raw, ...rest} = info;
+        return {
+          ...rest,
+          model: parsed.model || model_raw,
+          thinking_level: info.task_mode ? 'auto' : parsed.thinking || 'default',
+        };
       });
       surfaces.push({surface: kind, ...details});
     } catch (err) {
@@ -1062,12 +1296,23 @@ export async function listGeminiModels({surface = 'auto'} = {}) {
       resolved,
       async session => {
         const menu = await openModelMenuAndRead(session);
-        await cdpPressEscape(session);
+        await closeModelMenu(session);
+        const parsed = parseModelPill(menu.activeModel);
+        const selectedThinking = menu.thinkingLevels.find(t => t.selected);
         return {
           surface: resolved,
-          active_model: menu.activeModel,
-          models: menu.models.map(({text, selected}) => ({name: text, selected})),
-          thinking_levels: menu.thinkingLevels.map(({text, selected}) => ({name: text, selected})),
+          active_model: parsed.model || menu.activeModel,
+          active_thinking_level: selectedThinking?.canonical || parsed.thinking || '',
+          models: menu.models.map(({text, selected, locked}) => ({
+            name: text,
+            selected,
+            ...(locked ? {locked: true} : {}),
+          })),
+          thinking_levels: menu.thinkingLevels.map(({text, canonical, selected}) => ({
+            name: text,
+            level: canonical,
+            selected,
+          })),
           saved_defaults: loadPrefs(),
         };
       },
@@ -1275,8 +1520,11 @@ async function executeAsk(opts, runRecord = null) {
 
       // 4. Optional model & thinking level switch (Task mode manages thinking automatically)
       const appliedThinking = wantMode === 'task' ? '' : effectiveThinking;
-      if (effectiveModel || appliedThinking) {
-        await applyModelAndThinking(session, effectiveModel, appliedThinking);
+      const appliedModelInfo = await applyModelAndThinking(session, effectiveModel, appliedThinking);
+      const verifiedThinkingLevel = wantMode === 'task' ? 'auto' : appliedModelInfo.active_thinking_level || '';
+      if (runRecord) {
+        if (appliedModelInfo.active_model) runRecord.model = appliedModelInfo.active_model;
+        if (verifiedThinkingLevel) runRecord.thinkingLevel = verifiedThinkingLevel;
       }
 
       // 5. Optional local file/image attachments via CDP DOM.setFileInputFiles
@@ -1303,7 +1551,14 @@ async function executeAsk(opts, runRecord = null) {
         throw new Error(`Failed to locate prompt editor: ${pre?.error || 'unknown error'}`);
       }
 
-      await cdpClickPoint(session, pre.edPoint.x, pre.edPoint.y);
+      await session.evaluate(`(() => {
+        ${IN_PAGE_EXTRACTORS}
+        const ed = __gdmFindEditor();
+        if (ed) {
+          ed.focus();
+          ed.click();
+        }
+      })()`);
       await session.send('Input.dispatchKeyEvent', {
         type: 'rawKeyDown',
         key: 'a',
@@ -1372,7 +1627,16 @@ async function executeAsk(opts, runRecord = null) {
         runRecord.phase = 'submitting';
         runRecord.lastProgressAt = Date.now();
       }
-      await cdpClickPoint(session, sendResult.sendPoint.x, sendResult.sendPoint.y);
+      const domSent = await session.evaluate(`(() => {
+        ${IN_PAGE_EXTRACTORS}
+        const b = __gdmFindSendButton();
+        if (!b) return false;
+        b.click();
+        return true;
+      })()`);
+      if (!domSent) {
+        await cdpClickPoint(session, sendResult.sendPoint.x, sendResult.sendPoint.y);
+      }
 
       const prevCount = pre.prevCount;
       const prevQueryCount = pre.prevQueryCount;
@@ -1482,7 +1746,9 @@ async function executeAsk(opts, runRecord = null) {
           const nowMs = Date.now();
           let progressed = false;
           runRecord.conversationUrl = snap.url || runRecord.conversationUrl;
-          runRecord.model = snap.model || runRecord.model;
+          const snapParsed = parseModelPill(snap.model);
+          runRecord.model = snapParsed.model || runRecord.model;
+          if (snapParsed.thinking) runRecord.thinkingLevel = snapParsed.thinking;
           runRecord.generating = Boolean(snap.generating);
           if (snap.statusText && snap.statusText !== runRecord.statusText) {
             runRecord.statusText = snap.statusText;
@@ -1531,10 +1797,16 @@ async function executeAsk(opts, runRecord = null) {
                 }
                 await resetToNewChat(session, resolved).catch(() => {});
               }
+              const finalParsed = parseModelPill(snap.model);
+              const finalThinking =
+                wantMode === 'task'
+                  ? 'auto'
+                  : finalParsed.thinking || verifiedThinkingLevel || '';
               return {
                 response: snap.text,
                 ...(include_thoughts && snap.thoughts ? {thoughts: snap.thoughts} : {}),
-                model: snap.model,
+                model: finalParsed.model || appliedModelInfo.active_model || snap.model,
+                ...(finalThinking ? {thinking_level: finalThinking} : {}),
                 surface: resolved,
                 ...(modeInfo.mode && modeInfo.mode !== 'unchanged' ? {mode: modeInfo.mode} : {}),
                 ...(modeInfo.folder ? {folder: modeInfo.folder} : {}),
@@ -1574,6 +1846,7 @@ export async function askGemini(opts = {}) {
       phase: 'queued',
       surface: opts.surface || 'auto',
       model: '',
+      thinkingLevel: '',
       conversationUrl: '',
       statusText: '',
       generating: false,
@@ -1696,6 +1969,7 @@ export async function getGeminiRun({run_id, wait_ms = 0} = {}) {
     idle_seconds: idleSec,
     surface: rec.surface,
     ...(rec.model ? {model: rec.model} : {}),
+    ...(rec.thinkingLevel ? {thinking_level: rec.thinkingLevel} : {}),
     ...(rec.conversationUrl ? {conversation_url: rec.conversationUrl} : {}),
     ...(rec.statusText ? {ui_status: rec.statusText} : {}),
     generating: rec.generating,

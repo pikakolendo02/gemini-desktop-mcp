@@ -14,7 +14,7 @@ import {
 
 const SERVER_INFO = {
   name: 'gemini-desktop-mcp',
-  version: '1.3.1',
+  version: '1.4.0',
 };
 
 const SUPPORTED_PROTOCOLS = new Set(['2024-11-05', '2025-03-26', '2025-06-18']);
@@ -348,6 +348,7 @@ function formatAskOutput(res) {
   const meta = [
     `surface=${res.surface}`,
     `model=${res.model || 'unknown'}`,
+    ...(res.thinking_level ? [`thinking=${res.thinking_level}`] : []),
     ...(res.mode ? [`mode=${res.mode}`] : []),
     ...(res.folder ? [`folder=${res.folder}`] : []),
     ...(res.attached_files ? [`files=${res.attached_files.length}`] : []),

@@ -51,11 +51,11 @@
 
 | 工具名 | 说明 |
 | --- | --- |
-| `gemini_ask` | 核心提问工具，返回清洗后的 Markdown 回复。支持 `model`、`thinking_level`（仅对话模式有效，任务模式自动忽略）、`mode`（`chat`/`task`）、`folder`、`files`（本地文件/图片绝对路径数组）、`new_chat`、`conversation_url`、`ephemeral`、`async`、`include_thoughts`、`surface`（`auto`/`mini`/`main`）、`timeout_ms`（默认 600 秒 / 10 分钟，上限 1200 秒）。 |
-| `gemini_get_run` | 查询异步 `gemini_ask(async: true)` 任务的状态、增量预览或最终回复（支持 `wait_ms` 长轮询，最高 30 秒），并实时返回 `phase`、`health`（`active` / `thinking_quiet` / `possibly_stalled`）、`idle_seconds`、`status_hint` 与 `thinking_chars` 辅助区分正常深思考与真卡死。 |
+| `gemini_ask` | 核心提问工具，返回清洗后的 Markdown 回复及真实核验后的元数据（`model`、`thinking`、`surface`、`elapsed`、`url`）。支持 `model`、`thinking_level`（仅对话模式有效，任务模式自动忽略）、`mode`（`chat`/`task`）、`folder`、`files`（本地文件/图片绝对路径数组）、`new_chat`、`conversation_url`、`ephemeral`、`async`、`include_thoughts`、`surface`（`auto`/`mini`/`main`）、`timeout_ms`（默认 600 秒 / 10 分钟，上限 1200 秒）。 |
+| `gemini_get_run` | 查询异步 `gemini_ask(async: true)` 任务的状态、增量预览或最终回复（支持 `wait_ms` 长轮询，最高 30 秒），并实时返回 `phase`、`health`（`active` / `thinking_quiet` / `possibly_stalled`）、`idle_seconds`、`status_hint`、`thinking_level` 与 `thinking_chars` 辅助区分正常深思考与真卡死。 |
 | `gemini_cancel_run` | 按 `run_id` 取消异步任务，或不传参数直接点击当前窗口的「停止回答」。 |
-| `gemini_list_models` | 实时读取 Gemini Desktop 模式选择器中的全部可选模型与思考等级。 |
-| `gemini_set_model` | 持久化默认 `model` 与/或 `thinking_level` 至 `~/.config/gemini-desktop/mcp-prefs.json` 并立即切换界面（不发消息、不耗额度）。 |
+| `gemini_list_models` | 实时读取 Gemini Desktop 模式选择器中的全部可选模型（含订阅加锁标记 `locked`）、思考等级及当前 `active_thinking_level`。 |
+| `gemini_set_model` | 持久化默认 `model` 与/或 `thinking_level` 至 `~/.config/gemini-desktop/mcp-prefs.json` 并立即切换且二次核验（不发消息、不耗额度）。 |
 | `gemini_delete_chat` | 通过同源 RPC 静默删除指定或当前历史对话。 |
 | `gemini_new_chat` | 将指定视图重置为干净的新对话。 |
 | `gemini_read_last` | 无副作用读取指定视图最近 N 轮对话（干净 Markdown）。 |
