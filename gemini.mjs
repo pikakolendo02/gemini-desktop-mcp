@@ -1,17 +1,72 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import {listCdpTargets, withGeminiSession} from './cdp.mjs';
+import {isCdpConnectionError, listCdpTargets, withGeminiSession} from './cdp.mjs';
 
 const DEFAULT_TIMEOUT_MS = 600_000;
 const MAX_TIMEOUT_MS = 1_200_000;
 const QUIET_THINKING_MS = 90_000;
 const STALL_WARN_MS = 240_000;
-const PREFS_FILE = path.join(
+const DEFAULT_RATE_LIMIT_COOLDOWN_SEC = 300;
+const MAX_POLL_RECONNECTS = 4;
+const CONFIG_DIR = path.join(
   process.env.XDG_CONFIG_HOME || path.join(os.homedir(), '.config'),
   'gemini-desktop',
-  'mcp-prefs.json',
 );
+const PREFS_FILE = path.join(CONFIG_DIR, 'mcp-prefs.json');
+const COOLDOWNS_FILE = path.join(CONFIG_DIR, 'mcp-cooldowns.json');
+const SELECTORS_FILE =
+  (process.env.GEMINI_MCP_SELECTORS_FILE || '').trim() || path.join(CONFIG_DIR, 'mcp-selectors.json');
+
+const DEFAULT_SELECTORS = {
+  editor: [
+    'rich-textarea .ql-editor[contenteditable="true"]',
+    'rich-textarea [role="textbox"][contenteditable="true"]',
+    '.ql-editor[contenteditable="true"]',
+  ],
+  sendButton: [
+    'button.send-button',
+    'button.submit',
+    'button[data-test-id="send-button"]',
+    'button[aria-label*="发送"]',
+    'button[aria-label*="傳送"]',
+    'button[aria-label*="Send"]',
+    'button[aria-label*="Submit"]',
+  ],
+  stopButton: [
+    'button.send-button.stop',
+    'button.stop',
+    'button[aria-label*="停止"]',
+    'button[aria-label*="Stop"]',
+    'button[mattooltip*="停止"]',
+    'button[mattooltip*="Stop"]',
+  ],
+  modelButton: [
+    '[data-test-id="bard-mode-menu-button"] button',
+    '[data-test-id="bard-mode-menu-button"]',
+    'bard-mode-switcher button',
+    'button.input-area-switch',
+  ],
+  thinkingTrigger: ['.cdk-overlay-pane [value="thinking_level"]'],
+  newChatButton: [
+    'button[aria-label*="发起新对话"]',
+    'button[aria-label*="新对话"]',
+    'a[aria-label*="发起新对话"]',
+    'a[aria-label*="新对话"]',
+    'button[aria-label*="New chat"]',
+    'a[aria-label*="New chat"]',
+    '[data-test-id="new-chat-button"]',
+  ],
+  approvalContainer: [
+    'remy-confirmation-card-v2',
+    '[role="dialog"]',
+    '[role="alertdialog"]',
+    'mat-dialog-container',
+    'mat-card',
+    '[data-test-id*="confirmation"]',
+    '[data-test-id*="approval"]',
+  ],
+};
 
 const IMAGE_VIDEO_EXT_RE = /\.(png|jpe?g|webp|gif|bmp|svg|avif|mp4|webm|mov|mkv)$/i;
 
@@ -62,6 +117,129 @@ function savePrefs(patch) {
   fs.mkdirSync(path.dirname(PREFS_FILE), {recursive: true});
   fs.writeFileSync(PREFS_FILE, JSON.stringify(next, null, 2) + '\n', {mode: 0o600});
   return next;
+}
+
+function loadSelectorsInfo() {
+  const merged = {};
+  for (const [k, arr] of Object.entries(DEFAULT_SELECTORS)) {
+    merged[k] = [...arr];
+  }
+  const overridesApplied = [];
+  let source = 'builtin';
+  let error = '';
+  if (fs.existsSync(SELECTORS_FILE)) {
+    try {
+      const raw = JSON.parse(fs.readFileSync(SELECTORS_FILE, 'utf8'));
+      if (raw && typeof raw === 'object') {
+        source = 'override';
+        for (const [k, val] of Object.entries(raw)) {
+          if (!Object.hasOwn(DEFAULT_SELECTORS, k)) continue;
+          const list = Array.isArray(val)
+            ? val.map(s => String(s || '').trim()).filter(Boolean)
+            : typeof val === 'string' && val.trim()
+              ? [val.trim()]
+              : [];
+          if (list.length > 0) {
+            merged[k] = [...list, ...DEFAULT_SELECTORS[k].filter(s => !list.includes(s))];
+            overridesApplied.push(k);
+          }
+        }
+      }
+    } catch (err) {
+      error = `Invalid selectors override JSON (${SELECTORS_FILE}): ${err?.message || err}`;
+    }
+  }
+  return {selectors: merged, source, file: SELECTORS_FILE, overrides_applied: overridesApplied, ...(error ? {error} : {})};
+}
+
+function normalizeModelKey(name) {
+  const s = String(name || '').trim().toLowerCase();
+  if (!s) return '';
+  const m = s.match(/\b(hydrogen|neon|carbon|argon|flash|pro|ultra)\b/i);
+  if (m) return m[1].toLowerCase();
+  if (/自动|auto/i.test(s)) return 'auto';
+  return s.replace(/\s+/g, ' ');
+}
+
+function parseModelCandidates(raw) {
+  if (Array.isArray(raw)) {
+    return raw.map(x => String(x || '').trim()).filter(Boolean);
+  }
+  const str = String(raw || '').trim();
+  if (!str) return [];
+  return str
+    .split(/[,|]+/)
+    .map(x => x.trim())
+    .filter(Boolean);
+}
+
+function loadCooldowns() {
+  const now = Date.now();
+  const active = {};
+  try {
+    const raw = JSON.parse(fs.readFileSync(COOLDOWNS_FILE, 'utf8'));
+    if (raw && typeof raw === 'object') {
+      let dirty = false;
+      for (const [key, entry] of Object.entries(raw)) {
+        const until = Number(entry?.until || 0);
+        if (until > now) {
+          active[key] = {
+            until,
+            until_iso: new Date(until).toISOString(),
+            remaining_sec: Math.max(1, Math.ceil((until - now) / 1000)),
+            reason: String(entry?.reason || 'rate_limited'),
+          };
+        } else {
+          dirty = true;
+        }
+      }
+      if (dirty) {
+        saveCooldownsRaw(active);
+      }
+    }
+  } catch {
+    // no cooldown file yet
+  }
+  return active;
+}
+
+function saveCooldownsRaw(map) {
+  try {
+    const compact = {};
+    for (const [k, v] of Object.entries(map)) {
+      compact[k] = {until: v.until, reason: v.reason};
+    }
+    fs.mkdirSync(path.dirname(COOLDOWNS_FILE), {recursive: true});
+    fs.writeFileSync(COOLDOWNS_FILE, JSON.stringify(compact, null, 2) + '\n', {mode: 0o600});
+  } catch {
+    // ignore persistence failure
+  }
+}
+
+function recordModelCooldown(modelName, retryAfterSec = DEFAULT_RATE_LIMIT_COOLDOWN_SEC, reason = 'rate_limited') {
+  const key = normalizeModelKey(modelName);
+  if (!key) return null;
+  const secs = Math.min(86_400, Math.max(30, Math.round(Number(retryAfterSec) || DEFAULT_RATE_LIMIT_COOLDOWN_SEC)));
+  const until = Date.now() + secs * 1000;
+  const map = loadCooldowns();
+  map[key] = {until, until_iso: new Date(until).toISOString(), remaining_sec: secs, reason: String(reason).slice(0, 160)};
+  saveCooldownsRaw(map);
+  return {model_key: key, retry_after_sec: secs, until_iso: map[key].until_iso};
+}
+
+function getActiveCooldown(modelName, cooldowns = loadCooldowns()) {
+  const key = normalizeModelKey(modelName);
+  if (!key) return null;
+  return cooldowns[key] || null;
+}
+
+function textFingerprint(text) {
+  let hash = 0x811c9dc5;
+  const s = String(text || '');
+  for (let i = 0; i < s.length; i++) {
+    hash = Math.imul(hash ^ s.charCodeAt(i), 0x01000193);
+  }
+  return (hash >>> 0).toString(16);
 }
 
 function normalizeThinkingLevel(raw) {
@@ -144,8 +322,8 @@ async function cdpPressEscape(session) {
   });
 }
 
-// Reusable in-page DOM -> Markdown extractor (zero innerHTML, TrustedHTML safe)
-const IN_PAGE_EXTRACTORS = `
+// Reusable in-page DOM -> Markdown extractor + live selector injection (zero innerHTML, TrustedHTML safe)
+const IN_PAGE_EXTRACTORS_BODY = `
 function __gdmIsVisible(el) {
   if (!(el instanceof Element)) return false;
   const st = window.getComputedStyle(el);
@@ -350,28 +528,21 @@ function __gdmIsStopButton(btn) {
 }
 
 function __gdmFindStopButton() {
-  const candidates = document.querySelectorAll(
-    'button.send-button.stop, button.stop, button[aria-label*="停止"], button[aria-label*="Stop"], button[mattooltip*="停止"], button[mattooltip*="Stop"]',
-  );
-  for (const btn of candidates) {
-    if (btn.hasAttribute('disabled') || btn.getAttribute('aria-disabled') === 'true') continue;
-    if (__gdmIsVisible(btn) && __gdmIsStopButton(btn)) return btn;
+  for (const sel of __GDM_SEL.stopButton) {
+    let candidates = [];
+    try { candidates = document.querySelectorAll(sel); } catch { continue; }
+    for (const btn of candidates) {
+      if (btn.hasAttribute('disabled') || btn.getAttribute('aria-disabled') === 'true') continue;
+      if (__gdmIsVisible(btn) && __gdmIsStopButton(btn)) return btn;
+    }
   }
   return null;
 }
 
 function __gdmFindSendButton() {
-  const selectors = [
-    'button.send-button',
-    'button.submit',
-    'button[data-test-id="send-button"]',
-    'button[aria-label*="发送"]',
-    'button[aria-label*="傳送"]',
-    'button[aria-label*="Send"]',
-    'button[aria-label*="Submit"]',
-  ];
-  for (const sel of selectors) {
-    const btns = document.querySelectorAll(sel);
+  for (const sel of __GDM_SEL.sendButton) {
+    let btns = [];
+    try { btns = document.querySelectorAll(sel); } catch { continue; }
     for (const btn of btns) {
       if (btn.hasAttribute('disabled') || btn.getAttribute('aria-disabled') === 'true') continue;
       if (!__gdmIsVisible(btn)) continue;
@@ -383,23 +554,91 @@ function __gdmFindSendButton() {
 }
 
 function __gdmFindEditor() {
-  const selectors = [
-    'rich-textarea .ql-editor[contenteditable="true"]',
-    'rich-textarea [role="textbox"][contenteditable="true"]',
-    '.ql-editor[contenteditable="true"]',
-  ];
-  for (const sel of selectors) {
-    const el = document.querySelector(sel);
+  for (const sel of __GDM_SEL.editor) {
+    let el = null;
+    try { el = document.querySelector(sel); } catch { continue; }
     if (el) return el;
   }
   return null;
 }
 
+function __gdmFindModelButton() {
+  for (const sel of __GDM_SEL.modelButton) {
+    let el = null;
+    try { el = document.querySelector(sel); } catch { continue; }
+    if (el && __gdmIsVisible(el)) return el;
+  }
+  return null;
+}
+
 function __gdmActiveModelName() {
-  const btn = document.querySelector(
-    'bard-mode-switcher [data-test-id="bard-mode-menu-button"], [data-test-id="bard-mode-menu-button"], bard-mode-switcher button, button.input-area-switch',
-  );
+  const host = document.querySelector('[data-test-id="bard-mode-menu-button"]');
+  const btn = (host && __gdmIsVisible(host)) ? host : __gdmFindModelButton();
   return (btn?.innerText || btn?.getAttribute('aria-label') || '').replace(/\\s+/g, ' ').trim();
+}
+
+function __gdmDetectApprovalCard() {
+  const allowRe = /^(?:allow(?: once| this time)?|always allow|confirm|approve|(?:始终|总是|仅|只)?(?:允许|确认)(?:一次|这次|此次)?)$/i;
+  const denyRe = /^(?:don't allow|do not allow|deny|decline|reject|cancel|不允许|拒绝|取消)$/i;
+  const waitTitleRe = /(?:waiting for your input|(?:正在)?等待(?:你|您|用户)?(?:的)?(?:输入|确认|操作|批准))/i;
+  const norm = s => String(s || '').replace(/\\s+/g, ' ').replace(/[.!?:。！？：]+$/u, '').trim();
+
+  for (const sel of __GDM_SEL.approvalContainer) {
+    let nodes = [];
+    try { nodes = document.querySelectorAll(sel); } catch { continue; }
+    for (const card of nodes) {
+      if (!__gdmIsVisible(card)) continue;
+      if (card.closest('user-query, .cdk-overlay-pane gem-menu, [data-test-id="gem-mode-menu"]')) continue;
+      const btns = [...card.querySelectorAll('button, [role="button"]')].filter(
+        b => __gdmIsVisible(b) && !b.disabled && b.getAttribute('aria-disabled') !== 'true',
+      );
+      let hasAllow = false;
+      let hasDeny = false;
+      for (const b of btns) {
+        const lbl = norm(b.innerText || b.getAttribute('aria-label') || '');
+        if (allowRe.test(lbl)) hasAllow = true;
+        else if (denyRe.test(lbl)) hasDeny = true;
+      }
+      const cardText = norm(card.innerText || '');
+      const hasWaitTitle = waitTitleRe.test(cardText.slice(0, 200));
+      if ((hasAllow && hasDeny) || (hasWaitTitle && (hasAllow || btns.length > 0))) {
+        return {visible: true, summary: cardText.slice(0, 180) || 'Confirmation dialog requires manual approval'};
+      }
+    }
+  }
+  return {visible: false, summary: ''};
+}
+
+function __gdmDetectRateLimit() {
+  const limitRe = /(?:reached your (?:usage |daily |hourly |message )?limit|usage limit reached|too many requests|unusual traffic|temporarily unavailable due to high demand|已达到.*?(?:上限|限制)|达到.*?(?:使用|消息|频率)上限|请求过于频繁|异常流量)/i;
+  const parseRetry = txt => {
+    const h = txt.match(/(\\d+)\\s*(?:hours?|hrs?|小时|小時)/i);
+    if (h) return Number(h[1]) * 3600;
+    const m = txt.match(/(\\d+)\\s*(?:minutes?|mins?|分钟|分鐘)/i);
+    if (m) return Number(m[1]) * 60;
+    const s = txt.match(/(\\d+)\\s*(?:seconds?|secs?|秒)/i);
+    if (s) return Number(s[1]);
+    return 0;
+  };
+  const areas = [
+    ...document.querySelectorAll('[role="alert"], [role="status"], mat-snack-bar-container, .mdc-snackbar__label, .error-banner, .rate-limit-banner, .quota-banner, [data-test-id*="error"], [data-test-id*="limit"]'),
+  ];
+  // Also check latest model-response if it is short and matches a system limit notice
+  const resps = document.querySelectorAll('model-response');
+  if (resps.length > 0) {
+    const last = resps[resps.length - 1];
+    const t = (last.innerText || '').trim();
+    if (t.length > 0 && t.length < 400) areas.push(last);
+  }
+  for (const el of areas) {
+    if (!__gdmIsVisible(el) || el.closest('user-query')) continue;
+    const txt = (el.innerText || el.textContent || '').replace(/\\s+/g, ' ').trim();
+    if (!txt || txt.length > 500) continue;
+    if (limitRe.test(txt)) {
+      return {limited: true, message: txt.slice(0, 200), retryAfterSec: parseRetry(txt)};
+    }
+  }
+  return {limited: false, message: '', retryAfterSec: 0};
 }
 
 function __gdmIsTaskModeActive() {
@@ -416,6 +655,12 @@ function __gdmIsTaskModeActive() {
   return false;
 }
 `;
+
+const IN_PAGE_EXTRACTORS = {
+  toString() {
+    return `const __GDM_SEL = ${JSON.stringify(loadSelectorsInfo().selectors)};\n${IN_PAGE_EXTRACTORS_BODY}`;
+  },
+};
 
 async function waitForEditorReady(session, timeoutMs = 15_000) {
   const deadline = Date.now() + timeoutMs;
@@ -482,17 +727,9 @@ async function resetToNewChat(session, surface) {
 
   const newChatPoint = await session.evaluate(`(() => {
     ${IN_PAGE_EXTRACTORS}
-    const selectors = [
-      'button[aria-label*="发起新对话"]',
-      'button[aria-label*="新对话"]',
-      'a[aria-label*="发起新对话"]',
-      'a[aria-label*="新对话"]',
-      'button[aria-label*="New chat"]',
-      'a[aria-label*="New chat"]',
-      '[data-test-id="new-chat-button"]',
-    ];
-    for (const sel of selectors) {
-      const el = document.querySelector(sel);
+    for (const sel of __GDM_SEL.newChatButton) {
+      let el = null;
+      try { el = document.querySelector(sel); } catch { continue; }
       if (el && __gdmIsVisible(el)) {
         const r = el.getBoundingClientRect();
         return {x: r.left + r.width / 2, y: r.top + r.height / 2};
@@ -504,17 +741,9 @@ async function resetToNewChat(session, surface) {
     // Try fast DOM click first (10ms even on hidden /mini); fall back to CDP click if needed
     await session.evaluate(`(() => {
       ${IN_PAGE_EXTRACTORS}
-      const selectors = [
-        'button[aria-label*="发起新对话"]',
-        'button[aria-label*="新对话"]',
-        'a[aria-label*="发起新对话"]',
-        'a[aria-label*="新对话"]',
-        'button[aria-label*="New chat"]',
-        'a[aria-label*="New chat"]',
-        '[data-test-id="new-chat-button"]',
-      ];
-      for (const sel of selectors) {
-        const el = document.querySelector(sel);
+      for (const sel of __GDM_SEL.newChatButton) {
+        let el = null;
+        try { el = document.querySelector(sel); } catch { continue; }
         if (el && __gdmIsVisible(el)) {
           el.click();
           return true;
@@ -573,7 +802,11 @@ async function readOpenModelMenu(session) {
   const raw = await session.evaluate(`(() => {
     ${IN_PAGE_EXTRACTORS}
     const items = [...document.querySelectorAll('.cdk-overlay-pane [role="menuitem"], .cdk-overlay-pane [role="menuitemradio"], .cdk-overlay-pane button.mat-mdc-menu-item, .cdk-overlay-pane [role="option"]')];
-    const triggerEl = document.querySelector('.cdk-overlay-pane [value="thinking_level"]');
+    let triggerEl = null;
+    for (const sel of __GDM_SEL.thinkingTrigger) {
+      try { triggerEl = document.querySelector(sel); } catch { continue; }
+      if (triggerEl) break;
+    }
     const ctrlId = triggerEl?.getAttribute('aria-controls') || '';
     const subMenuEl = ctrlId ? document.getElementById(ctrlId) : null;
     const triggerRect = triggerEl ? triggerEl.getBoundingClientRect() : null;
@@ -667,9 +900,7 @@ async function openModelMenuAndRead(session, {expandThinking = false} = {}) {
     // Fast DOM click works in ~5ms even on hidden /mini windows; fall back to CDP click if needed
     const opened = await session.evaluate(`(() => {
       ${IN_PAGE_EXTRACTORS}
-      const btn = document.querySelector(
-        '[data-test-id="bard-mode-menu-button"] button, [data-test-id="bard-mode-menu-button"], bard-mode-switcher button, button.input-area-switch',
-      );
+      const btn = __gdmFindModelButton();
       if (!btn || !__gdmIsVisible(btn)) return null;
       const r = btn.getBoundingClientRect();
       btn.click();
@@ -691,10 +922,8 @@ async function openModelMenuAndRead(session, {expandThinking = false} = {}) {
       if (menuVisible) break;
       if (i === 4) {
         await session.evaluate(`(() => {
-          const btn = document.querySelector(
-            '[data-test-id="bard-mode-menu-button"] button, [data-test-id="bard-mode-menu-button"], bard-mode-switcher button, button.input-area-switch',
-          );
-          btn?.click();
+          ${IN_PAGE_EXTRACTORS}
+          __gdmFindModelButton()?.click();
         })()`);
       }
     }
@@ -708,7 +937,12 @@ async function openModelMenuAndRead(session, {expandThinking = false} = {}) {
 
   if (expandThinking && menu.hasThinkingTrigger && !menu.thinkingLevels.some(x => x.visible)) {
     await session.evaluate(`(() => {
-      const tl = document.querySelector('.cdk-overlay-pane [value="thinking_level"]');
+      ${IN_PAGE_EXTRACTORS}
+      let tl = null;
+      for (const sel of __GDM_SEL.thinkingTrigger) {
+        try { tl = document.querySelector(sel); } catch { continue; }
+        if (tl) break;
+      }
       if (!tl) return false;
       tl.dispatchEvent(new MouseEvent('mouseenter', {bubbles: true}));
       tl.click();
@@ -730,31 +964,75 @@ async function openModelMenuAndRead(session, {expandThinking = false} = {}) {
 }
 
 async function applyModelAndThinking(session, requestedModel, requestedThinking) {
-  const wantModel = String(requestedModel || '').trim();
+  const candidates = parseModelCandidates(requestedModel);
   const wantThinking = normalizeThinkingLevel(requestedThinking);
 
   let selectedModelText = '';
   let selectedThinkingText = '';
   let verifiedThinking = '';
+  let fallbackFrom = '';
+  const skippedModels = [];
 
-  if (wantModel) {
+  if (candidates.length > 0) {
     const menu = await openModelMenuAndRead(session);
-    const wantedLower = wantModel.toLowerCase();
-    const match = menu.models.find(m => m.text.toLowerCase().includes(wantedLower));
-    if (!match) {
+    const cooldowns = loadCooldowns();
+    let chosen = null;
+    let chosenCandidate = '';
+
+    for (const cand of candidates) {
+      const candLower = cand.toLowerCase();
+      const match = menu.models.find(m => m.text.toLowerCase().includes(candLower));
+      if (!match) {
+        skippedModels.push({candidate: cand, reason: 'not_found'});
+        continue;
+      }
+      if (match.locked) {
+        skippedModels.push({candidate: cand, model: match.text, reason: 'locked'});
+        continue;
+      }
+      const cd = getActiveCooldown(match.text, cooldowns) || getActiveCooldown(cand, cooldowns);
+      if (cd) {
+        skippedModels.push({
+          candidate: cand,
+          model: match.text,
+          reason: `cooldown (${cd.remaining_sec}s left)`,
+          retry_after_sec: cd.remaining_sec,
+        });
+        continue;
+      }
+      chosen = match;
+      chosenCandidate = cand;
+      break;
+    }
+
+    if (!chosen) {
       await closeModelMenu(session);
+      const cooled = skippedModels.filter(s => typeof s.retry_after_sec === 'number');
+      if (cooled.length > 0 && cooled.length === skippedModels.length) {
+        const minWait = Math.min(...cooled.map(s => s.retry_after_sec));
+        throw new Error(
+          `[RATE_LIMITED] All requested model candidate(s) (${candidates.join(', ')}) are currently in cooldown (shortest retry_after_sec=${minWait}s).`,
+        );
+      }
+      const locked = skippedModels.filter(s => s.reason === 'locked');
+      if (candidates.length === 1 && locked.length === 1) {
+        throw new Error(`Model "${locked[0].model}" is locked on the current Gemini subscription.`);
+      }
       throw new Error(
-        `Model "${wantModel}" not found. Available models: ${menu.models.map(m => m.text + (m.locked ? ' [locked]' : '')).join(' | ') || 'none'}`,
+        `No selectable model matched [${candidates.join(', ')}]. Skipped: ${JSON.stringify(skippedModels)}. ` +
+          `Available models: ${menu.models.map(m => m.text + (m.locked ? ' [locked]' : '')).join(' | ') || 'none'}`,
       );
     }
-    if (match.locked) {
-      await closeModelMenu(session);
-      throw new Error(`Model "${match.text}" is locked on the current Gemini subscription.`);
+
+    if (skippedModels.length > 0) {
+      fallbackFrom = skippedModels.map(s => `${s.candidate}(${s.reason})`).join(', ');
     }
-    selectedModelText = match.text;
-    if (!match.selected) {
+
+    selectedModelText = chosen.text;
+    if (!chosen.selected) {
+      const wantedLower = chosenCandidate.toLowerCase();
       const clicked = await session.evaluate(`(() => {
-        const modeId = ${JSON.stringify(match.modeId || '')};
+        const modeId = ${JSON.stringify(chosen.modeId || '')};
         let target = modeId ? document.querySelector('.cdk-overlay-pane gem-menu-item[data-mode-id="' + modeId + '"]') : null;
         if (!target) {
           const wanted = ${JSON.stringify(wantedLower)};
@@ -765,8 +1043,8 @@ async function applyModelAndThinking(session, requestedModel, requestedThinking)
         target.click();
         return true;
       })()`);
-      if (!clicked && match.visible) {
-        await cdpClickPoint(session, match.point.x, match.point.y);
+      if (!clicked && chosen.visible) {
+        await cdpClickPoint(session, chosen.point.x, chosen.point.y);
       }
       await sleep(280);
       await closeModelMenu(session);
@@ -818,7 +1096,7 @@ async function applyModelAndThinking(session, requestedModel, requestedThinking)
         if (checkPill.thinking === wantThinking) {
           verifiedThinking = wantThinking;
         } else {
-          const verifyMenu = await openModelMenuAndRead(session, {expandThinking: false});
+          const verifyMenu = await openModelMenuAndRead(session, {expandThinking: true});
           const activeOpt = verifyMenu.thinkingLevels.find(l => l.selected);
           verifiedThinking = activeOpt?.canonical || '';
           await closeModelMenu(session);
@@ -842,7 +1120,7 @@ async function applyModelAndThinking(session, requestedModel, requestedThinking)
       verifiedThinking = parsedPill.thinking;
     } else {
       // Pill omits default level badge (e.g. "low") — read exact selected thinking item quickly
-      const inspectMenu = await openModelMenuAndRead(session, {expandThinking: false}).catch(() => null);
+      const inspectMenu = await openModelMenuAndRead(session, {expandThinking: true}).catch(() => null);
       if (inspectMenu) {
         const activeOpt = inspectMenu.thinkingLevels.find(l => l.selected);
         verifiedThinking = activeOpt?.canonical || '';
@@ -856,6 +1134,8 @@ async function applyModelAndThinking(session, requestedModel, requestedThinking)
     ...(verifiedThinking ? {active_thinking_level: verifiedThinking} : {}),
     ...(selectedModelText ? {matched_model: selectedModelText} : {}),
     ...(selectedThinkingText ? {matched_thinking_level: selectedThinkingText} : {}),
+    ...(fallbackFrom ? {fallback_from: fallbackFrom} : {}),
+    ...(skippedModels.length > 0 ? {skipped_models: skippedModels} : {}),
   };
 }
 
@@ -1226,7 +1506,7 @@ async function resolveSurface(requestedSurface, {requireMain = false, preferMain
 
 // --- Exported MCP Operations ---
 
-export async function getGeminiStatus() {
+export async function getGeminiStatus({deep = false} = {}) {
   const {endpoint, targets} = await listCdpTargets();
   const geminiPages = targets.filter(
     t => t && t.type === 'page' && typeof t.url === 'string' && t.url.includes('gemini.google.com'),
@@ -1234,36 +1514,74 @@ export async function getGeminiStatus() {
 
   const surfaces = [];
   let quota = null;
+  const selInfo = loadSelectorsInfo();
+  const activeCooldowns = loadCooldowns();
 
   for (const target of geminiPages) {
     const isMini = /^https:\/\/gemini\.google\.com(?:\/u\/\d+)?\/mini(?:\/|\?|$)/.test(target.url);
     const kind = isMini ? 'mini' : 'main';
     try {
-      const details = await withGeminiSession(kind, async session => {
-        const info = await session.evaluate(`(() => {
-          ${IN_PAGE_EXTRACTORS}
+      const details = await withGeminiSession(
+        kind,
+        async session => {
+          const info = await session.evaluate(`(() => {
+            ${IN_PAGE_EXTRACTORS}
+            const approval = __gdmDetectApprovalCard();
+            const rateLimit = __gdmDetectRateLimit();
+            return {
+              url: location.href,
+              title: document.title,
+              visibility: document.visibilityState,
+              signed_in: !location.hostname.includes('accounts.google.com'),
+              model_raw: __gdmActiveModelName(),
+              model_button_ready: Boolean(__gdmFindModelButton()),
+              task_mode: __gdmIsTaskModeActive(),
+              generating: Boolean(__gdmFindStopButton()),
+              response_count: document.querySelectorAll('model-response').length,
+              editor_ready: Boolean(__gdmFindEditor()),
+              approval_card_visible: approval.visible,
+              ...(approval.visible ? {approval_summary: approval.summary} : {}),
+              rate_limited: rateLimit.limited,
+              ...(rateLimit.limited ? {rate_limit_message: rateLimit.message} : {}),
+            };
+          })()`);
+          if (!quota) {
+            quota = await fetchQuotaOnPage(session);
+          }
+          const parsed = parseModelPill(info.model_raw);
+          const {model_raw, ...rest} = info;
+          let doctor = undefined;
+          let verifiedThinking = info.task_mode ? 'auto' : parsed.thinking || 'default';
+          if (deep && info.signed_in && info.model_button_ready) {
+            try {
+              const menu = await openModelMenuAndRead(session, {expandThinking: true});
+              await closeModelMenu(session);
+              const activeOpt = menu.thinkingLevels.find(t => t.selected);
+              if (!info.task_mode && activeOpt?.canonical) {
+                verifiedThinking = activeOpt.canonical;
+              }
+              doctor = {
+                ok: Boolean(info.editor_ready && menu.models.length > 0 && !info.rate_limited && !info.approval_card_visible),
+                menu_open_ok: menu.models.length > 0,
+                models_count: menu.models.length,
+                unlocked_models: menu.models.filter(m => !m.locked).map(m => m.text),
+                locked_models: menu.models.filter(m => m.locked).map(m => m.text),
+                thinking_levels_count: menu.thinkingLevels.length,
+                active_thinking_level: activeOpt?.canonical || verifiedThinking,
+              };
+            } catch (docErr) {
+              doctor = {ok: false, menu_open_ok: false, error: docErr?.message || String(docErr)};
+            }
+          }
           return {
-            url: location.href,
-            title: document.title,
-            visibility: document.visibilityState,
-            model_raw: __gdmActiveModelName(),
-            task_mode: __gdmIsTaskModeActive(),
-            generating: Boolean(__gdmFindStopButton()),
-            response_count: document.querySelectorAll('model-response').length,
-            editor_ready: Boolean(__gdmFindEditor()),
+            ...rest,
+            model: parsed.model || model_raw,
+            thinking_level: verifiedThinking,
+            ...(doctor ? {doctor} : {}),
           };
-        })()`);
-        if (!quota) {
-          quota = await fetchQuotaOnPage(session);
-        }
-        const parsed = parseModelPill(info.model_raw);
-        const {model_raw, ...rest} = info;
-        return {
-          ...rest,
-          model: parsed.model || model_raw,
-          thinking_level: info.task_mode ? 'auto' : parsed.thinking || 'default',
-        };
-      });
+        },
+        {emulateFocus: Boolean(deep)},
+      );
       surfaces.push({surface: kind, ...details});
     } catch (err) {
       surfaces.push({surface: kind, url: target.url, error: err?.message || String(err)});
@@ -1283,6 +1601,13 @@ export async function getGeminiStatus() {
     cdp_endpoint: endpoint.httpBase,
     cdp_source: endpoint.source,
     saved_defaults: loadPrefs(),
+    selectors: {
+      source: selInfo.source,
+      file: selInfo.file,
+      overrides_applied: selInfo.overrides_applied,
+      ...(selInfo.error ? {error: selInfo.error} : {}),
+    },
+    active_cooldowns: activeCooldowns,
     surfaces,
     quota,
     recent_runs: recentRuns,
@@ -1448,7 +1773,10 @@ async function executeAsk(opts, runRecord = null) {
   }
 
   const prefs = loadPrefs();
-  const effectiveModel = String(model || prefs.default_model || '').trim();
+  const effectiveModel =
+    Array.isArray(model) && model.length > 0
+      ? model
+      : String(model || prefs.default_model || '').trim();
   const effectiveThinking = normalizeThinkingLevel(thinking_level || prefs.default_thinking_level || '');
   const wantMode = folder ? 'task' : String(mode || '').trim().toLowerCase();
   const requireMain = wantMode === 'task' || Boolean(folder) || Boolean(conversation_url);
@@ -1646,70 +1974,135 @@ async function executeAsk(opts, runRecord = null) {
       let seenActivity = false;
       let retriedSend = false;
       let lastText = '';
+      let lastHash = '';
       let lastUrl = '';
       let lastGenerating = false;
       let lastThoughtChars = 0;
       let stableSince = 0;
+      let stablePolls = 0;
+      let reconnectCount = 0;
+      let approvalSeenSince = 0;
 
-      // 7. Poll until generation finishes (or cancelled)
+      // 7. Poll until generation finishes (or cancelled) with resilient CDP reconnect
       while (Date.now() < deadline) {
         if (runRecord?.cancelled) {
-          const stopPt = await session.evaluate(`(() => {
-            ${IN_PAGE_EXTRACTORS}
-            const b = __gdmFindStopButton();
-            if (!b) return null;
-            const r = b.getBoundingClientRect();
-            return {x: r.left + r.width / 2, y: r.top + r.height / 2};
-          })()`);
-          if (stopPt) await cdpClickPoint(session, stopPt.x, stopPt.y);
+          const stopPt = await session
+            .evaluate(`(() => {
+              ${IN_PAGE_EXTRACTORS}
+              const b = __gdmFindStopButton();
+              if (!b) return null;
+              const r = b.getBoundingClientRect();
+              return {x: r.left + r.width / 2, y: r.top + r.height / 2};
+            })()`)
+            .catch(() => null);
+          if (stopPt) await cdpClickPoint(session, stopPt.x, stopPt.y).catch(() => {});
           throw new Error('Run cancelled by user.');
         }
 
         await sleep(400);
 
-        const snap = await session.evaluate(`(() => {
-          ${IN_PAGE_EXTRACTORS}
-          if (location.hostname.includes('accounts.google.com')) {
-            return {blocked: 'Signed out — redirected to accounts.google.com'};
+        let snap;
+        try {
+          snap = await session.evaluate(`(() => {
+            ${IN_PAGE_EXTRACTORS}
+            if (location.hostname.includes('accounts.google.com')) {
+              return {blocked: '[NEEDS_HUMAN] Signed out — redirected to accounts.google.com'};
+            }
+            const captcha = document.querySelector('iframe[src*="recaptcha"], #captcha-form');
+            if (captcha && __gdmIsVisible(captcha)) {
+              return {blocked: '[NEEDS_HUMAN] CAPTCHA / human verification challenge detected in Gemini Desktop'};
+            }
+            const approval = __gdmDetectApprovalCard();
+            const rateLimit = __gdmDetectRateLimit();
+            const responses = [...document.querySelectorAll('model-response')];
+            const queryCount = document.querySelectorAll('user-query').length;
+            const generating = Boolean(__gdmFindStopButton());
+            const hasNew = responses.length > ${prevCount};
+            const latestEl = hasNew ? responses[responses.length - 1] : null;
+            const latest = latestEl ? __gdmExtractResponse(latestEl, ${Boolean(include_thoughts)}) : null;
+            const latestRaw = latestEl ? (latestEl.innerText || '').trim() : '';
+            const stoppedNotice = Boolean(
+              hasNew && !generating && !latest?.text && /停止这条回答|停止了此回答|stopped this response/i.test(latestRaw),
+            );
+            const ed = __gdmFindEditor();
+            const editorNonEmpty = Boolean((ed?.innerText || '').replace(/\\u200B/g, '').trim());
+            const sb = __gdmFindSendButton();
+            const sbRect = sb ? sb.getBoundingClientRect() : null;
+            return {
+              url: location.href,
+              model: __gdmActiveModelName(),
+              generating,
+              responseCount: responses.length,
+              hasNewQuery: queryCount > ${prevQueryCount},
+              hasNew,
+              stoppedNotice,
+              approval,
+              rateLimit,
+              text: latest?.text || '',
+              thoughts: latest?.thoughts || '',
+              thoughtChars: latest?.thoughtChars || 0,
+              thoughtPreview: latest?.thoughtPreview || '',
+              statusText: latest?.statusText || '',
+              hasCopyButton: Boolean(latest?.hasCopyButton),
+              editorNonEmpty,
+              sendPoint: sbRect ? {x: sbRect.left + sbRect.width / 2, y: sbRect.top + sbRect.height / 2} : null,
+            };
+          })()`);
+        } catch (pollErr) {
+          if (isCdpConnectionError(pollErr) && typeof session.reconnectSurface === 'function' && reconnectCount < MAX_POLL_RECONNECTS) {
+            reconnectCount++;
+            if (runRecord) {
+              runRecord.reconnects = reconnectCount;
+              runRecord.statusText = `Reconnecting CDP (attempt ${reconnectCount}/${MAX_POLL_RECONNECTS})...`;
+            }
+            await session.reconnectSurface();
+            continue;
           }
-          const captcha = document.querySelector('iframe[src*="recaptcha"], #captcha-form');
-          if (captcha && __gdmIsVisible(captcha)) {
-            return {blocked: 'CAPTCHA / human verification challenge detected in Gemini Desktop'};
-          }
-          const responses = [...document.querySelectorAll('model-response')];
-          const queryCount = document.querySelectorAll('user-query').length;
-          const generating = Boolean(__gdmFindStopButton());
-          const hasNew = responses.length > ${prevCount};
-          const latestEl = hasNew ? responses[responses.length - 1] : null;
-          const latest = latestEl ? __gdmExtractResponse(latestEl, ${Boolean(include_thoughts)}) : null;
-          const latestRaw = latestEl ? (latestEl.innerText || '').trim() : '';
-          const stoppedNotice = Boolean(
-            hasNew && !generating && !latest?.text && /停止这条回答|停止了此回答|stopped this response/i.test(latestRaw),
-          );
-          const ed = __gdmFindEditor();
-          const editorNonEmpty = Boolean((ed?.innerText || '').replace(/\\u200B/g, '').trim());
-          const sb = __gdmFindSendButton();
-          const sbRect = sb ? sb.getBoundingClientRect() : null;
-          return {
-            url: location.href,
-            model: __gdmActiveModelName(),
-            generating,
-            responseCount: responses.length,
-            hasNewQuery: queryCount > ${prevQueryCount},
-            hasNew,
-            stoppedNotice,
-            text: latest?.text || '',
-            thoughts: latest?.thoughts || '',
-            thoughtChars: latest?.thoughtChars || 0,
-            thoughtPreview: latest?.thoughtPreview || '',
-            statusText: latest?.statusText || '',
-            hasCopyButton: Boolean(latest?.hasCopyButton),
-            editorNonEmpty,
-            sendPoint: sbRect ? {x: sbRect.left + sbRect.width / 2, y: sbRect.top + sbRect.height / 2} : null,
-          };
-        })()`);
+          throw pollErr;
+        }
 
-        if (snap?.blocked) throw new Error(snap.blocked);
+        if (snap?.blocked) {
+          if (runRecord) {
+            runRecord.blockedReason = 'needs_human';
+            runRecord.blockedDetail = snap.blocked;
+          }
+          throw new Error(snap.blocked);
+        }
+        if (snap?.rateLimit?.limited) {
+          const activeMod = parseModelPill(snap.model).model || appliedModelInfo.active_model || String(effectiveModel || '');
+          const retrySec = snap.rateLimit.retryAfterSec || DEFAULT_RATE_LIMIT_COOLDOWN_SEC;
+          const cd = recordModelCooldown(activeMod, retrySec, snap.rateLimit.message);
+          if (runRecord) {
+            runRecord.blockedReason = 'rate_limited';
+            runRecord.blockedDetail = snap.rateLimit.message;
+            runRecord.retryAfterSec = cd?.retry_after_sec || retrySec;
+          }
+          throw new Error(
+            `[RATE_LIMITED] Gemini reported a rate limit on "${activeMod || 'current model'}": ${snap.rateLimit.message}` +
+              ` (cooldown recorded: ${cd?.retry_after_sec || retrySec}s). Switch to another model (e.g. Hydrogen) or retry later.`,
+          );
+        }
+        if (snap?.approval?.visible) {
+          if (!approvalSeenSince) approvalSeenSince = Date.now();
+          if (runRecord) {
+            runRecord.blockedReason = 'approval_card';
+            runRecord.blockedDetail = snap.approval.summary;
+            runRecord.lastProgressAt = Date.now();
+          } else if (Date.now() - approvalSeenSince >= 15_000) {
+            throw new Error(
+              `[NEEDS_HUMAN] Gemini Desktop is showing an Allow/Deny confirmation card: "${snap.approval.summary}". ` +
+                `Please approve or deny it manually in Gemini Desktop.`,
+            );
+          }
+          stableSince = 0;
+          continue;
+        } else if (approvalSeenSince) {
+          approvalSeenSince = 0;
+          if (runRecord && runRecord.blockedReason === 'approval_card') {
+            runRecord.blockedReason = '';
+            runRecord.blockedDetail = '';
+          }
+        }
         if (snap.stoppedNotice) {
           throw new Error('Gemini response was stopped before any output was produced.');
         }
@@ -1779,15 +2172,22 @@ async function executeAsk(opts, runRecord = null) {
 
         if (snap.generating) {
           stableSince = 0;
-          if (snap.text) lastText = snap.text;
+          stablePolls = 0;
+          if (snap.text) {
+            lastText = snap.text;
+            lastHash = textFingerprint(snap.text);
+          }
           continue;
         }
 
         if (snap.hasNew && snap.text) {
-          if (snap.text === lastText) {
+          const curHash = textFingerprint(snap.text);
+          if (curHash === lastHash && snap.text === lastText) {
             if (!stableSince) stableSince = Date.now();
+            stablePolls++;
             const settleNeeded = snap.hasCopyButton ? 600 : 1200;
-            if (Date.now() - stableSince >= settleNeeded) {
+            const minPolls = snap.hasCopyButton ? 2 : 3;
+            if (Date.now() - stableSince >= settleNeeded && stablePolls >= minPolls) {
               let deletedEphemeral = false;
               if (ephemeral) {
                 const cid = extractConversationId(snap.url);
@@ -1807,6 +2207,8 @@ async function executeAsk(opts, runRecord = null) {
                 ...(include_thoughts && snap.thoughts ? {thoughts: snap.thoughts} : {}),
                 model: finalParsed.model || appliedModelInfo.active_model || snap.model,
                 ...(finalThinking ? {thinking_level: finalThinking} : {}),
+                ...(appliedModelInfo.fallback_from ? {fallback_from: appliedModelInfo.fallback_from} : {}),
+                ...(reconnectCount > 0 ? {reconnects: reconnectCount} : {}),
                 surface: resolved,
                 ...(modeInfo.mode && modeInfo.mode !== 'unchanged' ? {mode: modeInfo.mode} : {}),
                 ...(modeInfo.folder ? {folder: modeInfo.folder} : {}),
@@ -1818,7 +2220,9 @@ async function executeAsk(opts, runRecord = null) {
             }
           } else {
             lastText = snap.text;
+            lastHash = curHash;
             stableSince = Date.now();
+            stablePolls = 1;
           }
         }
       }
@@ -1849,6 +2253,10 @@ export async function askGemini(opts = {}) {
       thinkingLevel: '',
       conversationUrl: '',
       statusText: '',
+      blockedReason: '',
+      blockedDetail: '',
+      retryAfterSec: 0,
+      reconnects: 0,
       generating: false,
       startedAt: now,
       lastProgressAt: now,
@@ -1915,10 +2323,14 @@ export async function getGeminiRun({run_id, wait_ms = 0} = {}) {
     return {
       run_id: rec.id,
       status: rec.status,
+      ...(rec.blockedReason ? {health: rec.blockedReason === 'rate_limited' ? 'rate_limited' : 'needs_human', blocked_reason: rec.blockedReason} : {}),
+      ...(rec.retryAfterSec ? {retry_after_sec: rec.retryAfterSec} : {}),
       surface: rec.surface,
       phase: rec.phase,
       ...(rec.model ? {model: rec.model} : {}),
+      ...(rec.thinkingLevel ? {thinking_level: rec.thinkingLevel} : {}),
       ...(rec.conversationUrl ? {conversation_url: rec.conversationUrl} : {}),
+      ...(rec.reconnects ? {reconnects: rec.reconnects} : {}),
       elapsed_ms: elapsedMs,
       error: rec.error,
       ...(rec.thinkingChars ? {thinking_chars: rec.thinkingChars} : {}),
@@ -1930,7 +2342,10 @@ export async function getGeminiRun({run_id, wait_ms = 0} = {}) {
   let health = 'active';
   let statusHint = '';
 
-  if (rec.status === 'queued') {
+  if (rec.blockedReason === 'approval_card') {
+    health = 'needs_human';
+    statusHint = `Gemini Desktop is showing an Allow/Deny confirmation card (${rec.blockedDetail || 'action requires approval'}). Approve or deny manually in Gemini Desktop.`;
+  } else if (rec.status === 'queued') {
     health = 'active';
     statusHint = 'Waiting in local serial queue for previous run to finish.';
   } else if (rec.phase === 'streaming') {
@@ -1970,6 +2385,8 @@ export async function getGeminiRun({run_id, wait_ms = 0} = {}) {
     surface: rec.surface,
     ...(rec.model ? {model: rec.model} : {}),
     ...(rec.thinkingLevel ? {thinking_level: rec.thinkingLevel} : {}),
+    ...(rec.blockedReason ? {blocked_reason: rec.blockedReason, blocked_detail: rec.blockedDetail} : {}),
+    ...(rec.reconnects ? {reconnects: rec.reconnects} : {}),
     ...(rec.conversationUrl ? {conversation_url: rec.conversationUrl} : {}),
     ...(rec.statusText ? {ui_status: rec.statusText} : {}),
     generating: rec.generating,

@@ -91,6 +91,17 @@ export function pickGeminiTarget(targets, surface = 'mini') {
   );
 }
 
+export function isCdpConnectionError(err) {
+  const msg = String(err?.message || err || '');
+  return (
+    /CDP WebSocket (?:is not open|closed unexpectedly|error)/i.test(msg) ||
+    /Timed out connecting to CDP WebSocket/i.test(msg) ||
+    /CDP command .* timed out/i.test(msg) ||
+    /Failed to connect to Gemini Desktop CDP/i.test(msg) ||
+    /ECONNREFUSED|ECONNRESET|EPIPE|fetch failed/i.test(msg)
+  );
+}
+
 export class CdpSession {
   constructor(wsUrl) {
     this.wsUrl = wsUrl;
@@ -200,7 +211,46 @@ export class CdpSession {
       } catch {}
       this.ws = null;
     }
+    for (const [, entry] of this.pending) {
+      clearTimeout(entry.timer);
+      entry.reject(new Error('CDP WebSocket closed unexpectedly'));
+    }
+    this.pending.clear();
   }
+
+  async reconnect(newWsUrl = '', timeoutMs = 5000) {
+    this.close();
+    if (newWsUrl) this.wsUrl = newWsUrl;
+    return this.connect(timeoutMs);
+  }
+}
+
+export async function reconnectGeminiSession(
+  session,
+  surface,
+  {emulateFocus = false, backoffs = [250, 500, 1000]} = {},
+) {
+  let lastErr = null;
+  for (let i = 0; i < backoffs.length; i++) {
+    if (backoffs[i] > 0) {
+      await new Promise(r => setTimeout(r, backoffs[i]));
+    }
+    try {
+      const {targets} = await listCdpTargets();
+      const target = pickGeminiTarget(targets, surface);
+      if (!target.webSocketDebuggerUrl) {
+        throw new Error(`Target ${target.id} has no webSocketDebuggerUrl`);
+      }
+      await session.reconnect(target.webSocketDebuggerUrl, 5000);
+      if (emulateFocus) {
+        await session.send('Emulation.setFocusEmulationEnabled', {enabled: true}).catch(() => {});
+      }
+      return target;
+    } catch (err) {
+      lastErr = err;
+    }
+  }
+  throw lastErr || new Error(`Failed to reconnect CDP session for surface "${surface}"`);
 }
 
 export async function withGeminiSession(surface, fn, {emulateFocus = false} = {}) {
@@ -210,6 +260,7 @@ export async function withGeminiSession(surface, fn, {emulateFocus = false} = {}
     throw new Error(`Target ${target.id} has no webSocketDebuggerUrl`);
   }
   const session = new CdpSession(target.webSocketDebuggerUrl);
+  session.reconnectSurface = () => reconnectGeminiSession(session, surface, {emulateFocus});
   await session.connect();
   try {
     if (emulateFocus) {

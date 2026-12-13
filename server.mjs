@@ -14,7 +14,7 @@ import {
 
 const SERVER_INFO = {
   name: 'gemini-desktop-mcp',
-  version: '1.4.0',
+  version: '1.5.0',
 };
 
 const SUPPORTED_PROTOCOLS = new Set(['2024-11-05', '2025-03-26', '2025-06-18']);
@@ -23,9 +23,9 @@ const SERVER_INSTRUCTIONS = [
   'gemini-desktop-mcp bridges a locally running Gemini Desktop client (via its local CDP debugging port) as a low-frequency external brain using your Gemini web 5h/weekly quota.',
   '',
   'Recommended usage & rules:',
-  '1. Call gemini_status first to verify connectivity, active surfaces, and 5h/weekly quota. Use gemini_list_models to inspect available models and thinking levels, and gemini_set_model to persist defaults.',
-  '2. For one-off lookups or reviews, pass ephemeral: true so the temporary chat is deleted from history automatically. For multi-turn work, keep and pass back the returned conversation_url.',
-  '3. For deep reasoning, high thinking levels, or Task mode, pass async: true (default timeout is 600s / 10 min, max 1200s) and poll with gemini_get_run(run_id, wait_ms: 20000). gemini_get_run reports phase, health ("active" | "thinking_quiet" | "possibly_stalled"), idle_seconds, status_hint, and thinking_chars so you can tell active deep thinking from a genuine stall; if health becomes "possibly_stalled" or a run times out, check gemini_read_last(surface) before retrying or call gemini_cancel_run.',
+  '1. Call gemini_status first to verify connectivity, active surfaces, cooldowns, and 5h/weekly quota (pass deep: true for a live DOM doctor check). Use gemini_list_models to inspect available/locked models and thinking levels, and gemini_set_model to persist defaults.',
+  '2. For one-off lookups or reviews, pass ephemeral: true so the temporary chat is deleted from history automatically. For multi-turn work, keep and pass back the returned conversation_url. model also supports priority fallback chains like "Neon,Hydrogen" (automatically skips locked or cooled-down models).',
+  '3. For deep reasoning, high thinking levels, or Task mode, pass async: true (default timeout is 600s / 10 min, max 1200s) and poll with gemini_get_run(run_id, wait_ms: 20000). gemini_get_run reports phase, health ("active" | "thinking_quiet" | "possibly_stalled" | "needs_human" | "rate_limited"), idle_seconds, status_hint, thinking_level, and thinking_chars. Transient CDP drops auto-reconnect during polling. If health is "needs_human", ask the user to approve/sign in manually; if "rate_limited", switch to another model (cooldown is recorded automatically).',
   '4. To inspect local images, PDFs, or large source files, pass absolute paths via files: ["/abs/path/..."] instead of pasting large blobs into the prompt.',
   '5. For multi-step local workspace tasks inside connected folders, pass mode: "task" and folder (requires the Gemini main window to be open or minimized; note that Task mode does NOT support manual thinking_level — Gemini manages reasoning depth automatically in Task mode).',
   '6. Keep usage serialized and low-frequency; do not spam concurrent requests.',
@@ -59,8 +59,9 @@ const TOOLS = [
           description: 'The prompt or question to send to Gemini.',
         },
         model: {
-          type: 'string',
-          description: 'Optional model name (partial match, e.g. "Neon", "Carbon", "Hydrogen", "自动"). Defaults to saved preference.',
+          description:
+            'Optional model name or priority fallback chain (partial match, e.g. "Neon", "Hydrogen", "Neon,Hydrogen", or ["Carbon", "Neon", "Hydrogen"]). Automatically skips locked or rate-limited models. Defaults to saved preference.',
+          oneOf: [{type: 'string'}, {type: 'array', items: {type: 'string'}}],
         },
         thinking_level: {
           type: 'string',
@@ -123,7 +124,7 @@ const TOOLS = [
   {
     name: 'gemini_get_run',
     description:
-      'Poll an asynchronous gemini_ask(async: true) run. Returns live phase, health ("active" | "thinking_quiet" | "possibly_stalled"), idle_seconds, status_hint, thinking progress, partial output, or the final Markdown response.',
+      'Poll an asynchronous gemini_ask(async: true) run. Returns live phase, health ("active" | "thinking_quiet" | "possibly_stalled" | "needs_human" | "rate_limited"), idle_seconds, status_hint, thinking_level, thinking progress, partial output, or the final Markdown response.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -265,10 +266,16 @@ const TOOLS = [
   {
     name: 'gemini_status',
     description:
-      'Check Gemini Desktop CDP connectivity, active port (auto-read from DevToolsActivePort), open surfaces/models, saved defaults, recent async runs, and live 5h/weekly quota usage.',
+      'Check Gemini Desktop CDP connectivity, active port (auto-read from DevToolsActivePort), open surfaces/models, saved defaults, selector overrides, active model cooldowns, recent async runs, and live 5h/weekly quota usage. Pass deep: true to run a live DOM doctor check on each surface.',
     inputSchema: {
       type: 'object',
-      properties: {},
+      properties: {
+        deep: {
+          type: 'boolean',
+          description: 'If true, runs a live DOM doctor check (verifies editor, model menu open/close, unlocked/locked models, thinking levels) on each open surface. Default: false.',
+          default: false,
+        },
+      },
     },
   },
 ];
@@ -349,10 +356,12 @@ function formatAskOutput(res) {
     `surface=${res.surface}`,
     `model=${res.model || 'unknown'}`,
     ...(res.thinking_level ? [`thinking=${res.thinking_level}`] : []),
+    ...(res.fallback_from ? [`fallback_from=${res.fallback_from}`] : []),
     ...(res.mode ? [`mode=${res.mode}`] : []),
     ...(res.folder ? [`folder=${res.folder}`] : []),
     ...(res.attached_files ? [`files=${res.attached_files.length}`] : []),
     ...(res.ephemeral_deleted !== undefined ? [`ephemeral_deleted=${res.ephemeral_deleted}`] : []),
+    ...(res.reconnects ? [`reconnects=${res.reconnects}`] : []),
     `elapsed=${(res.elapsed_ms / 1000).toFixed(1)}s`,
     `url=${res.conversation_url}`,
   ];
@@ -398,7 +407,7 @@ async function handleToolCall(name, args = {}) {
       return {content: [{type: 'text', text: JSON.stringify(res, null, 2)}]};
     }
     case 'gemini_status': {
-      const res = await getGeminiStatus();
+      const res = await getGeminiStatus(args);
       return {content: [{type: 'text', text: JSON.stringify(res, null, 2)}]};
     }
     default:
