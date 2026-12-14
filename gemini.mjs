@@ -642,7 +642,15 @@ function __gdmDetectRateLimit() {
 }
 
 function __gdmIsTaskModeActive() {
-  // In Task mode, the folder picker button ("文件夹" / "Folder") is shown in the input bar
+  // Check active segmented pill ("任务" / "Task") OR visible folder picker button ("文件夹" / "Folder")
+  const segs = [...document.querySelectorAll('gem-segmented-button button, .gem-segmented-button-action')];
+  for (const b of segs) {
+    if (!__gdmIsVisible(b)) continue;
+    const txt = (b.innerText || '').replace(/\\s+/g, ' ').trim();
+    if (/^(任务|任務|Task|Tasks)$/i.test(txt) && b.getAttribute('aria-pressed') === 'true') {
+      return true;
+    }
+  }
   const btns = [...document.querySelectorAll('button')];
   for (const b of btns) {
     if (!__gdmIsVisible(b)) continue;
@@ -1161,24 +1169,25 @@ async function setChatOrTaskMode(session, desiredMode, folderName) {
       );
     }
 
-    // Try clicking the visible "任务" / "Task" pill button first, else use native shortcut Ctrl+.
-    const togglePt = await session.evaluate(`(() => {
+    // Try clicking the visible "任务"/"Task" (or "对话"/"Chat") segmented button via fast DOM click first, else Ctrl+.
+    const toggleRes = await session.evaluate(`(() => {
       ${IN_PAGE_EXTRACTORS}
-      const btns = [...document.querySelectorAll('button')];
+      const wantTask = ${JSON.stringify(wantTask)};
+      const re = wantTask ? /^(任务|任務|Task|Tasks)$/i : /^(对话|對話|Chat)$/i;
+      const btns = [...document.querySelectorAll('gem-segmented-button button, .gem-segmented-button-action, button')];
       for (const b of btns) {
         if (!__gdmIsVisible(b)) continue;
         const txt = (b.innerText || '').replace(/\\s+/g, ' ').trim();
-        if (/^(任务|任務|Task|Tasks)$/i.test(txt)) {
+        if (re.test(txt)) {
           const r = b.getBoundingClientRect();
-          return {x: r.left + r.width / 2, y: r.top + r.height / 2};
+          b.click();
+          return {clicked: true, x: r.left + r.width / 2, y: r.top + r.height / 2};
         }
       }
       return null;
     })()`);
 
-    if (togglePt) {
-      await cdpClickPoint(session, togglePt.x, togglePt.y);
-    } else {
+    if (!toggleRes) {
       await session.send('Input.dispatchKeyEvent', {
         type: 'rawKeyDown',
         key: '.',
@@ -1194,9 +1203,14 @@ async function setChatOrTaskMode(session, desiredMode, folderName) {
         modifiers: 2,
       });
     }
-    await sleep(450);
+    await sleep(550);
 
-    const afterToggle = await session.evaluate(`(() => { ${IN_PAGE_EXTRACTORS} return __gdmIsTaskModeActive(); })()`);
+    let afterToggle = await session.evaluate(`(() => { ${IN_PAGE_EXTRACTORS} return __gdmIsTaskModeActive(); })()`);
+    if (wantTask && !afterToggle && toggleRes) {
+      await cdpClickPoint(session, toggleRes.x, toggleRes.y);
+      await sleep(550);
+      afterToggle = await session.evaluate(`(() => { ${IN_PAGE_EXTRACTORS} return __gdmIsTaskModeActive(); })()`);
+    }
     if (wantTask && !afterToggle) {
       throw new Error(
         'Could not activate Task mode. Make sure the Gemini Desktop main window is open on a new chat and Task mode is enabled.',
@@ -1206,7 +1220,7 @@ async function setChatOrTaskMode(session, desiredMode, folderName) {
 
   let selectedFolder = '';
   if (wantTask && folderName) {
-    const folderBtnPt = await session.evaluate(`(() => {
+    const folderBtnRes = await session.evaluate(`(() => {
       ${IN_PAGE_EXTRACTORS}
       const btns = [...document.querySelectorAll('button')];
       for (const b of btns) {
@@ -1215,38 +1229,48 @@ async function setChatOrTaskMode(session, desiredMode, folderName) {
         const aria = b.getAttribute('aria-label') || '';
         if (/^(文件夹|資料夾|Folders?)$/i.test(txt) || /文件夹|資料夾|connected folder|attach folder/i.test(aria)) {
           const r = b.getBoundingClientRect();
+          b.click();
           return {x: r.left + r.width / 2, y: r.top + r.height / 2};
         }
       }
       return null;
     })()`);
 
-    if (!folderBtnPt) {
-      throw new Error('Folder dropdown button not found in Task mode.');
+    if (!folderBtnRes) {
+      throw new Error(
+        'Folder dropdown button not found in Task mode (note: connected folders only appear in the main window /app, not /mini).',
+      );
     }
 
-    await cdpClickPoint(session, folderBtnPt.x, folderBtnPt.y);
-    await sleep(350);
+    await sleep(400);
 
     const wantedLower = String(folderName).trim().toLowerCase();
-    const scan = await session.evaluate(`(() => {
-      ${IN_PAGE_EXTRACTORS}
-      const wanted = ${JSON.stringify(wantedLower)};
-      const candidates = [...document.querySelectorAll('.cdk-overlay-pane button, .cdk-overlay-pane [role="menuitem"], .cdk-overlay-pane [role="option"], .cdk-overlay-pane mat-list-item, .cdk-overlay-pane li')];
-      const available = [];
-      let match = null;
-      for (const el of candidates) {
-        if (!__gdmIsVisible(el)) continue;
-        const txt = (el.innerText || '').replace(/\\s+/g, ' ').trim();
-        if (!txt || /搜索文件夹|添加新文件夹|Search folders|Add new folder/i.test(txt)) continue;
-        available.push(txt);
-        if (!match && txt.toLowerCase().includes(wanted)) {
-          const r = el.getBoundingClientRect();
-          match = {text: txt, point: {x: r.left + r.width / 2, y: r.top + r.height / 2}};
+    const scanFolders = () =>
+      session.evaluate(`(() => {
+        ${IN_PAGE_EXTRACTORS}
+        const wanted = ${JSON.stringify(wantedLower)};
+        const candidates = [...document.querySelectorAll('.cdk-overlay-pane button, .cdk-overlay-pane [role="menuitem"], .cdk-overlay-pane [role="option"], .cdk-overlay-pane mat-list-item, .cdk-overlay-pane li')];
+        const available = [];
+        let match = null;
+        for (const el of candidates) {
+          if (!__gdmIsVisible(el)) continue;
+          const txt = (el.innerText || '').replace(/\\s+/g, ' ').trim();
+          if (!txt || /搜索文件夹|添加新文件夹|Search folders|Add new folder/i.test(txt)) continue;
+          available.push(txt);
+          if (!match && txt.toLowerCase().includes(wanted)) {
+            const r = el.getBoundingClientRect();
+            match = {text: txt, point: {x: r.left + r.width / 2, y: r.top + r.height / 2}};
+          }
         }
-      }
-      return {available, match};
-    })()`);
+        return {available, match};
+      })()`);
+
+    let scan = await scanFolders();
+    if (!scan?.available?.length) {
+      await cdpClickPoint(session, folderBtnRes.x, folderBtnRes.y);
+      await sleep(400);
+      scan = await scanFolders();
+    }
 
     if (!scan?.match) {
       await cdpPressEscape(session);
@@ -1255,7 +1279,24 @@ async function setChatOrTaskMode(session, desiredMode, folderName) {
       );
     }
 
-    await cdpClickPoint(session, scan.match.point.x, scan.match.point.y);
+    const picked = await session.evaluate(`(() => {
+      ${IN_PAGE_EXTRACTORS}
+      const wanted = ${JSON.stringify(wantedLower)};
+      const candidates = [...document.querySelectorAll('.cdk-overlay-pane button, .cdk-overlay-pane [role="menuitem"], .cdk-overlay-pane [role="option"], .cdk-overlay-pane mat-list-item, .cdk-overlay-pane li')];
+      for (const el of candidates) {
+        if (!__gdmIsVisible(el)) continue;
+        const txt = (el.innerText || '').replace(/\\s+/g, ' ').trim();
+        if (!txt || /搜索文件夹|添加新文件夹|Search folders|Add new folder/i.test(txt)) continue;
+        if (txt.toLowerCase().includes(wanted)) {
+          el.click();
+          return true;
+        }
+      }
+      return false;
+    })()`);
+    if (!picked) {
+      await cdpClickPoint(session, scan.match.point.x, scan.match.point.y);
+    }
     await sleep(350);
     selectedFolder = scan.match.text;
   }

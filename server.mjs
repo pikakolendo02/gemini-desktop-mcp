@@ -14,7 +14,7 @@ import {
 
 const SERVER_INFO = {
   name: 'gemini-desktop-mcp',
-  version: '1.5.0',
+  version: '1.5.1',
 };
 
 const SUPPORTED_PROTOCOLS = new Set(['2024-11-05', '2025-03-26', '2025-06-18']);
