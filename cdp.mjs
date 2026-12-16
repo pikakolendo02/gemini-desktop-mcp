@@ -27,7 +27,9 @@ export function resolveCdpEndpoint() {
   } catch {
     throw new Error(
       `Cannot read Gemini Desktop CDP port file (${portFile}). ` +
-        `Make sure Gemini Desktop is running and "Enable local CDP debugging" is turned on in Settings → Scripts.`,
+        `Start Gemini Desktop manually and wait for it to finish loading, then make sure ` +
+        `"Enable local CDP debugging" is turned on in Settings → Scripts. ` +
+        `This MCP server does not launch Gemini (avoid login autostart with --hide; it can hang before the network is ready).`,
     );
   }
 
@@ -59,7 +61,7 @@ export async function listCdpTargets() {
   } catch (err) {
     throw new Error(
       `Failed to connect to Gemini Desktop CDP at ${endpoint.httpBase} (${err?.message || err}). ` +
-        `Check that Gemini Desktop is running with CDP enabled.`,
+        `Check that Gemini Desktop is running with CDP enabled (start it manually; this MCP server does not launch it).`,
     );
   }
   if (!resp.ok) {

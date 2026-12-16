@@ -25,6 +25,14 @@
 2. 本地已运行并登录 **Gemini Desktop**，且已开启本地 CDP 调试：
    - 在 [`gemini-desktop-linux`](https://github.com/xxnuo/gemini-desktop-linux) 中：打开 **设置 → 脚本 → 启用本地 CDP 调试（随机端口）**，然后重启 Gemini。
 
+## 启动方式与按需连接（推荐）
+
+本 MCP 服务端本身**不会拉起 Gemini Desktop**，只通过已有 CDP 端口连接；请避免 Gemini 开机自启，按需手动启动：
+
+1. **关闭 Gemini 的开机启动**：设置里关闭 `openAtLogin`（Linux 上它会在 `~/.config/autostart/com.google.Gemini.desktop` 写入 `Exec=/usr/bin/gemini-desktop --hide`）。开机时网络/代理尚未就绪，`--hide` 隐藏窗口可能卡在 `ERR_NETWORK_CHANGED`，表现为“动不了的 Gemini”。
+2. **MCP 宿主侧默认禁用、用时再连**：OpenCode V2 等会随服务启动自动连接已配置 MCP 的宿主，建议在配置中写 `"disabled": true` 防止开机常驻 `node` 进程；需要时在 `/mcps` 手动 connect（或改回 `disabled: false` 后 `opencode reload` / 重启宿主）。
+3. **推荐使用顺序**：用户手动打开 Gemini Desktop 并等页面加载完成 → 在宿主中 connect/enable `gemini-desktop` → 调用 `gemini_status` 确认连通；用完后 disconnect。若宿主配置目录是符号链接（如 `~/.config/opencode`），OpenCode 的文件监听可能不会热重载，改配置后需 `opencode reload`。
+
 ## 快速接入（Cherry Studio 等 MCP 客户端）
 
 在 Cherry Studio 中添加 **`STDIO`** 类型 MCP 服务器（或直接导入以下 JSON）：

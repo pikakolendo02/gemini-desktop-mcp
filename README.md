@@ -25,6 +25,14 @@ A **zero-dependency** local [Model Context Protocol (MCP)](https://modelcontextp
 2. **Gemini Desktop** running and signed in, with local CDP debugging enabled:
    - In [`gemini-desktop-linux`](https://github.com/xxnuo/gemini-desktop-linux): open **Settings → Scripts → Enable local CDP debugging (random port)**, then restart Gemini Desktop.
 
+## Startup & On-Demand Usage (Recommended)
+
+This MCP server **never launches Gemini Desktop**; it only connects to an existing CDP endpoint. Avoid starting Gemini at login and connect the MCP server only when needed:
+
+1. **Disable Gemini's launch-at-login**: turn off `openAtLogin` in Gemini settings (on Linux it writes `~/.config/autostart/com.google.Gemini.desktop` with `Exec=/usr/bin/gemini-desktop --hide`). Starting hidden at login before the network/proxy is ready can leave the hidden window stuck at `ERR_NETWORK_CHANGED` — an apparently broken Gemini.
+2. **Keep the MCP server disabled by default**: hosts such as OpenCode V2 eagerly spawn configured MCP servers (one `node` process per instance/location). Set `"disabled": true` in the host config to avoid boot-time processes; connect it manually via `/mcps` when needed (or set `disabled: false` and run `opencode reload` / restart the host).
+3. **Recommended flow**: start Gemini Desktop manually and wait for the page to load → connect/enable `gemini-desktop` in the host → verify with `gemini_status` → disconnect when done. If the host config directory is a symlink (e.g. `~/.config/opencode`), OpenCode's file watcher may fail to hot-reload; run `opencode reload` after editing config.
+
 ## Quick Start (Cherry Studio / MCP Clients)
 
 Add a **STDIO** MCP server in Cherry Studio (or any MCP-compatible host):

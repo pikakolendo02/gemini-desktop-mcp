@@ -29,6 +29,7 @@ const SERVER_INSTRUCTIONS = [
   '4. To inspect local images, PDFs, or large source files, pass absolute paths via files: ["/abs/path/..."] instead of pasting large blobs into the prompt.',
   '5. For multi-step local workspace tasks inside connected folders, pass mode: "task" and folder (requires the Gemini main window to be open or minimized; note that Task mode does NOT support manual thinking_level — Gemini manages reasoning depth automatically in Task mode).',
   '6. Keep usage serialized and low-frequency; do not spam concurrent requests.',
+  '7. This server never launches Gemini Desktop and does not require it at login: if gemini_status reports a missing DevToolsActivePort/CDP connection, ask the user to start Gemini Desktop manually and wait for the page to load before retrying (avoid login autostart with --hide, which can hang on network startup).',
 ].join('\n');
 
 const GUIDE_MARKDOWN = `# Gemini Desktop MCP Usage Guide
